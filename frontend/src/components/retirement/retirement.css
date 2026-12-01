@@ -55,11 +55,33 @@
 .rt-menu hr { border: 0; border-top: 1px solid var(--rt-rule); margin: 6px 4px; }
 .rt-menu .link { grid-template-columns: 1fr; color: var(--rt-ink-2); font-size: 13px; }
 
+/* Spending what-if notice: fixed to the corner of the view, so it shows wherever
+   you are on the page and takes no room in it (sticky can't work here: the
+   layout's <main> is an overflow container that never scrolls). */
 .rt-note {
-  margin-top: 14px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
-  padding: 10px 14px; border-radius: 10px; background: rgba(21, 30, 61, 0.06); font-size: 14px;
+  position: fixed; right: 20px; bottom: 16px; z-index: 40; max-width: calc(100vw - 40px);
+  display: flex; gap: 6px 14px; align-items: center; flex-wrap: wrap;
+  padding: 10px 16px; border-radius: 10px; background: var(--rt-navy); color: #f5f0e6;
+  font-size: 14px; box-shadow: 0 6px 22px rgba(21, 30, 61, 0.22);
 }
-.rt-note button { border: 0; background: none; font: inherit; color: var(--rt-navy); text-decoration: underline; cursor: pointer; padding: 0; }
+.rt-note button { border: 0; background: none; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; padding: 0; }
+.rt-note button:focus-visible { outline-color: #f5f0e6; }
+
+/* The last projection stays up, dimmed, while a what-if recomputes. */
+.rt-answers { transition: opacity 0.18s ease; }
+.rt-answers.is-updating { opacity: 0.55; }
+
+/* Monthly budget field: one focus treatment (the page-wide offset ring plus the
+   app's number-input glow plus a blue border made three stacked rings). */
+.rt .rt-budget-input {
+  background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 6px;
+  padding: 6px 8px; font: 700 14px/1.2 'DM Mono', monospace; font-variant-numeric: tabular-nums;
+  color: var(--text-primary); transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.rt .rt-budget-input:focus, .rt .rt-budget-input:focus-visible {
+  outline: none; border-radius: 6px; border-color: var(--rt-navy);
+  box-shadow: 0 0 0 3px rgba(21, 30, 61, 0.12);
+}
 
 /* ── Verdict ─────────────────────────────────────────────── */
 .rt-verdict { margin: 40px 0 0; max-width: 900px; }

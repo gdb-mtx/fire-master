@@ -340,6 +340,10 @@ export function useRetirementProjection(
     queryFn: () =>
       fetchJSON<WealthPoolProjection>(`${BASE}/fire/wealth-projection?${params.toString()}`),
     enabled,
+    // A spending what-if reruns the SAME plan: keep its last result on screen while
+    // the new one loads (the page used to drop to its skeleton on every edit).
+    // Another plan's numbers are never shown in its place.
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[3] === plan ? prev : undefined),
   });
 }
 

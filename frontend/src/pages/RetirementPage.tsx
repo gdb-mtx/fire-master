@@ -194,9 +194,16 @@ function SpendingSensitivityCard({
   // includes them. Legacy configs keep the fixed three-bucket breakdown.
   const lines = b?.properties ?? [];
   const inBudget = lines.filter((l) => l.in_budget);
-  const onTop = lines.filter((l) => !l.in_budget);
+  const onTop = lines.filter((l) => !l.in_budget && !l.closed);
   const outside = b?.outside_budget_monthly ?? 0;
-  const total = displayBase + healthcare + outside;
+  // A home already sold stops costing today, though its cost may still sit
+  // inside the saved budget: the engine takes it off, so the total does too.
+  const soldAdj = b?.sold_adjustment_monthly ?? 0;
+  const total = displayBase + healthcare + outside + soldAdj;
+
+  // The field is edited as text and applied when it holds a real amount. Bound
+  // straight to the number, clearing it snapped back to the saved value.
+  const [draft, setDraft] = useState<string | null>(null);
 
   // Recompute non-housing when user adjusts total budget
   const nonHousing = !b
@@ -207,7 +214,7 @@ function SpendingSensitivityCard({
 
   return (
     <div className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-5">
-      <div className="flex items-center justify-between mb-4">
+      <div className="flex items-center justify-between mb-4 min-h-[26px]">
         <h3 className="text-sm font-medium text-[var(--text-secondary)]">
           Monthly Spending
         </h3>
@@ -223,23 +230,36 @@ function SpendingSensitivityCard({
 
       {/* Total budget input */}
       <div className="mb-4">
-        <label className="text-[11px] uppercase tracking-wider text-[var(--text-secondary)] mb-1.5 block">
+        <label htmlFor="rt-budget" className="text-[11px] uppercase tracking-wider text-[var(--text-secondary)] mb-1.5 block">
           Total Monthly Budget
           <span className="normal-case tracking-normal ml-1 opacity-60">(incl. housing)</span>
         </label>
-        <div className="flex items-baseline gap-1">
+        <div className="flex items-baseline gap-1 flex-wrap">
           <span className="text-sm text-[var(--text-secondary)]">$</span>
           <input
-            type="number"
-            value={displayBase}
+            id="rt-budget"
+            type="text"
+            inputMode="decimal"
+            autoComplete="off"
+            value={draft ?? String(displayBase)}
+            onFocus={() => setDraft(String(displayBase))}
             onChange={(e) => {
-              const v = parseFloat(e.target.value);
-              onBaseChange(isNaN(v) ? null : v);
+              const raw = e.target.value.replace(/[^\d.]/g, "");
+              setDraft(raw);
+              const v = parseFloat(raw);
+              if (!isNaN(v) && v > 0) onBaseChange(v === currentBase ? null : v);
             }}
-            className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded px-2 py-1.5 text-sm font-mono font-bold text-[var(--text-primary)] w-28 focus:border-[var(--blue)] focus:outline-none transition-colors"
+            onBlur={() => setDraft(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+              if (e.key === "Escape") { onBaseChange(null); e.currentTarget.blur(); }
+            }}
+            className="rt-budget-input w-28"
           />
           <span className="text-xs text-[var(--text-secondary)]">/mo</span>
           <span className="text-xs text-[var(--text-secondary)] ml-2">
+            {soldAdj < 0 && `− $${(-soldAdj).toLocaleString()} for homes already sold `}
+            {soldAdj > 0 && `+ $${soldAdj.toLocaleString()} rent after homes sold `}
             + ${healthcare.toLocaleString()} healthcare
             {outside > 0 && ` + $${outside.toLocaleString()} unsold-property carry`}
           </span>
@@ -259,10 +279,14 @@ function SpendingSensitivityCard({
             {inBudget.map((l) => (
               <div key={l.label}>
                 <div className="flex justify-between">
-                  <span className="text-[var(--text-secondary)]">{l.label} housing</span>
-                  <span className="font-mono text-[var(--text-primary)]">${l.monthly_cost.toLocaleString()}</span>
+                  <span className="text-[var(--text-secondary)]">
+                    {l.label} housing{l.closed && " (sold, no longer paid)"}
+                  </span>
+                  <span className={"font-mono text-[var(--text-primary)]" + (l.closed ? " line-through opacity-60" : "")}>
+                    ${l.monthly_cost.toLocaleString()}
+                  </span>
                 </div>
-                {l.mortgage_pi > 0 && (
+                {l.mortgage_pi > 0 && !l.closed && (
                   <div className="flex justify-between pl-3">
                     <span className="text-[var(--text-secondary)] opacity-60">P&I ${l.mortgage_pi.toLocaleString()} + other ${(l.monthly_cost - l.mortgage_pi).toLocaleString()}</span>
                   </div>
@@ -294,7 +318,13 @@ function SpendingSensitivityCard({
           <div className="mt-3 text-[10px] text-[var(--text-secondary)] opacity-60 leading-relaxed">
             {lines.map((l) => (
               <span key={l.label}>
-                {l.held ? (
+                {l.closed ? (
+                  l.in_budget && l.monthly_cost > 0 ? (
+                    <>{l.label}: sold. Its ${l.monthly_cost.toLocaleString()} is still inside the budget number and is taken off the total.{" "}</>
+                  ) : (
+                    <>{l.label}: sold.{" "}</>
+                  )
+                ) : l.held ? (
                   <>{l.label}: held (no sale planned).{" "}</>
                 ) : (
                   <>
@@ -434,7 +464,9 @@ export default function RetirementPage() {
   }, [baseOverride]);
   const spendingOverrideCents = debouncedOverride != null ? Math.round(debouncedOverride * 12 * 100) : undefined;
 
-  const { data: projection, isLoading } = useRetirementProjection("active", spendingOverrideCents);
+  const { data: projection, isLoading, isPlaceholderData } = useRetirementProjection("active", spendingOverrideCents);
+  // Between a keystroke and its answer the last projection stays on screen, dimmed.
+  const updating = baseOverride !== debouncedOverride || isPlaceholderData;
 
   // Compare with: another plan's line on the holdings chart (remembered per browser).
   const [compareId, setCompareId] = useState<string>(readCompare);
@@ -479,13 +511,6 @@ export default function RetirementPage() {
           </div>
         </div>
 
-        {debouncedOverride != null && (
-          <div className="rt-note" role="status">
-            <span>Showing this plan at <b className="num">{money(debouncedOverride)}</b> a month of spending, not your saved number.</span>
-            <button type="button" onClick={() => setBaseOverride(null)}>Back to the saved plan</button>
-          </div>
-        )}
-
         {isLoading && <Skeleton />}
 
         {!isLoading && !plan && (
@@ -496,7 +521,7 @@ export default function RetirementPage() {
         )}
 
         {plan && words && bridgeA && (
-          <>
+          <div className={"rt-answers" + (updating ? " is-updating" : "")} aria-busy={updating}>
             <Verdict words={words} />
             <BeforeYouRely />
 
@@ -519,7 +544,7 @@ export default function RetirementPage() {
             </section>
 
             <HowItWorks items={projection?.assumptions ?? []} />
-          </>
+          </div>
         )}
 
         <section className="rt-more" aria-labelledby="rt-more-h">
@@ -739,6 +764,16 @@ export default function RetirementPage() {
             )}
           </div>
         </section>
+
+        {/* Fixed to the corner of the view: it shows wherever you are (the budget
+            field is far below the charts) and never pushes the page down under
+            the cursor, as it did when it was inserted above the verdict. */}
+        {debouncedOverride != null && (
+          <div className="rt-note" role="status">
+            <span>Showing this plan at <b className="num">{money(debouncedOverride)}</b> a month of spending, not your saved number.</span>
+            <button type="button" onClick={() => setBaseOverride(null)}>Back to the saved plan</button>
+          </div>
+        )}
       </div>
     </Layout>
   );

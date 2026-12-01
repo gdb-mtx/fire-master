@@ -130,6 +130,8 @@ export interface PropertyCostLine {
   post_sale_rent: number;
   /** no sale date: kept for good, its carrying cost never ends */
   held?: boolean;
+  /** already sold: its cost is off (and any rent on) from today */
+  closed?: boolean;
 }
 
 export interface SpendingBreakdown {
@@ -142,6 +144,8 @@ export interface SpendingBreakdown {
   /** property_sales configs: one line per property; empty for legacy configs */
   properties?: PropertyCostLine[];
   outside_budget_monthly?: number;
+  /** closed sales: minus each sold home's in-budget cost, plus its rent after */
+  sold_adjustment_monthly?: number;
 }
 
 export interface SpendingSensitivity {

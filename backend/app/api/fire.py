@@ -10,7 +10,7 @@ from app.core.database import get_db
 from app.core.merge import json_merge_patch
 from app.engines.fire_projections import FireProjectionsEngine
 from app.engines.net_worth import NetWorthEngine
-from app.engines.plan_months import is_held, pin_plan_months
+from app.engines.plan_months import is_closed, is_held, pin_plan_months
 from app.engines.spending import SpendingEngine
 from app.models.fire_config import FireConfig
 from app.models.fire_config_history import FireConfigHistory
@@ -367,6 +367,7 @@ def spending_breakdown(ca: dict, base_monthly: float) -> SpendingBreakdown:
     # the budget and understated the modeled monthly total by its cost.
     property_lines: list[PropertyCostLine] = []
     outside_budget = 0.0
+    sold_adjustment = 0.0
     sales = ca.get("property_sales") or []
     if sales:
         buckets = {"miami": "primary", "park_city": "secondary", "sauvie": "income"}
@@ -383,10 +384,15 @@ def spending_breakdown(ca: dict, base_monthly: float) -> SpendingBreakdown:
                 in_budget=in_budget,
                 post_sale_rent=float(sale.get("post_sale_rent", 0) or 0),
                 held=is_held(sale),
+                closed=is_closed(sale),
             ))
             if in_budget and bucket in in_budget_by_bucket:
                 in_budget_by_bucket[bucket] += cost
-            if not in_budget:
+            if is_closed(sale):
+                # Already sold: the engine takes an in-budget cost off and puts any
+                # rent on from month 0; a cost carried on top simply stops.
+                sold_adjustment += float(sale.get("post_sale_rent", 0) or 0) - (cost if in_budget else 0.0)
+            elif not in_budget:
                 outside_budget += cost
             if bucket == "primary":
                 primary_pi = float(sale.get("mortgage_pi", 0) or 0)
@@ -405,6 +411,7 @@ def spending_breakdown(ca: dict, base_monthly: float) -> SpendingBreakdown:
         post_sale_rent=post_sale_rent,
         properties=property_lines,
         outside_budget_monthly=outside_budget,
+        sold_adjustment_monthly=sold_adjustment,
     )
 
 

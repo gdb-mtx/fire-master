@@ -332,6 +332,7 @@ class PropertyCostLine(BaseModel):
     in_budget: bool  # True: inside target spending, removed at sale. False: added ON TOP while held.
     post_sale_rent: float = 0
     held: bool = False  # no sale date: kept for good, carrying cost never ends
+    closed: bool = False  # sale already happened: cost is off (and any rent on) from today
 
 
 class SpendingBreakdown(BaseModel):
@@ -346,6 +347,9 @@ class SpendingBreakdown(BaseModel):
     # in_base_burn treatment. Empty for legacy configs, which use the fields above.
     properties: list[PropertyCostLine] = []
     outside_budget_monthly: float = 0  # held costs the engine adds on top of the budget
+    # Closed sales (property_sales[].closed): what the engine already applies today —
+    # minus each sold property's in-budget cost, plus its post-sale rent.
+    sold_adjustment_monthly: float = 0
 
 
 class SpendingSensitivityResponse(BaseModel):
