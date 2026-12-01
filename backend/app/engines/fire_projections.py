@@ -160,6 +160,37 @@ def property_sale_net_proceeds(s: dict, sale_m: int, re_appreciation_rate: float
     return max(0.0, gross_after_fees - cap_gains_tax - amortized_payoff(s, sale_m))
 
 
+def plan_property_lines(
+    property_sales: list[dict], m: int, today: date, occupancy: float,
+) -> tuple[float, float]:
+    """What the plan's properties add to MONTHLY spending and income, `m` months
+    from today, relative to the base budget and the listed income sources.
+
+    The same rules project_wealth_pools applies to `property_sales`:
+      held, carried on top of the budget (in_base_burn: false) → + its cost;
+      sold (a dated sale reached, or closed) → − its cost if it sat inside the
+      budget, + its post-sale rent, − its rental income (× occupancy when
+      occupancy_adjusted) — the income source row has no sale-aware end date.
+    Returns (spending change, income change) in dollars a month.
+    """
+    spend = income = 0.0
+    for s in property_sales:
+        if not isinstance(s, dict):
+            continue
+        offset = sale_offset(s, today)
+        in_budget = s.get("in_base_burn", True)
+        cost = float(s.get("monthly_cost", 0) or 0)
+        if offset is not None and m >= offset:
+            if in_budget:
+                spend -= cost
+            spend += float(s.get("post_sale_rent", 0) or 0)
+            occ = occupancy if s.get("occupancy_adjusted") else 1.0
+            income -= float(s.get("monthly_income", 0) or 0) * occ
+        elif not in_budget:
+            spend += cost
+    return spend, income
+
+
 def sale_event_suppressed(cf, property_sales: list[dict]) -> bool:
     """True when a property_sales entry owns this cashflow event: an INCOME event
     whose name contains the entry's suppress_cashflow_match (the hand-made
@@ -534,15 +565,29 @@ class FireProjectionsEngine:
         )
 
     async def compute_fire_number(self) -> FireNumberResponse:
-        """Compute FIRE number using draw-down-to-target-legacy strategy.
+        """What has to be invested to pay for the plan's recurring life: the
+        present value of every year's shortfall, from retirement (or from today,
+        once retired) to life expectancy.
 
-        Year-by-year PV of net withdrawals, accounting for:
-        - SS/pension starting at specific ages (not day 1 of retirement)
-        - Spending phases (go-go / slow-go / no-go reduction with age)
-        - Target legacy as terminal value
+        Each month's shortfall is the plan's own recurring flows, the ones
+        project_wealth_pools runs:
+        - the budget, with each property as the plan treats it — a home carried on
+          top of the budget until it sells, a home inside the budget until it
+          sells, its rent after (plan_property_lines) — times the spending phase
+          (go-go / slow-go / no-go);
+        - health insurance until Medicare (not phased);
+        - less continuing income sources (rentals at the plan's occupancy, and a
+          sold rental's income gone), Social Security and pension from their
+          ages, and recurring cashflow events (probability-weighted).
+        One-time money is NOT subtracted: sale proceeds, payouts and vests are
+        assets (or not yet anyone's), not income. Target legacy is a terminal value.
 
-        Uses geometric mean return (volatility-adjusted) to match Monte Carlo
-        median outcomes: geo_return ≈ arithmetic_return - σ²/2.
+        Years are discounted at the geometric real return (volatility-adjusted)
+        to match Monte Carlo medians: geo_return ≈ arithmetic_return - σ²/2.
+
+        Until Nov 2026 this was target spending minus undated income and Social
+        Security, nothing else: a plan with health insurance, a home carried on
+        top of the budget and a planned sale read at a third of its real need.
         """
         from app.engines.monte_carlo import DEFAULT_RETURN_STD
 
@@ -552,54 +597,97 @@ class FireProjectionsEngine:
 
         annual_spending_cents = await self._get_annual_spending(config)
         income_sources = await self._get_income_sources()
+        today = date.today()
+        ca = config.custom_assumptions or {}
 
         # Real return rate with volatility drag (geometric mean)
         arithmetic_real = (config.expected_annual_return - config.expected_inflation_rate) / 100.0
         volatility_drag = (DEFAULT_RETURN_STD ** 2) / 2
         real_return = arithmetic_real - volatility_drag
 
-        # Years in retirement
+        # Time axis. Not yet retired: the years from the retirement age on (the pot
+        # needed AT retirement). Already retired: the years still ahead, from today —
+        # counting from a retirement age already passed added years already lived.
         retirement_age = config.target_retirement_age or 55
-        years_in_retirement = config.life_expectancy - retirement_age
+        retirement_date = self._get_retirement_date(config)
+        current_age = self._compute_age(config, today) if config.date_of_birth else None
+        if retirement_date and retirement_date > today:
+            start_age: float = retirement_age
+            start_month = (retirement_date.year - today.year) * 12 + (retirement_date.month - today.month)
+        else:
+            start_age = max(float(retirement_age), current_age) if current_age else retirement_age
+            start_month = 0
+        years_in_retirement = config.life_expectancy - start_age
 
         if years_in_retirement <= 0 or real_return <= 0:
-            fire_number_cents = annual_spending_cents * max(1, years_in_retirement)
+            fire_number_cents = int(annual_spending_cents * max(1, years_in_retirement))
         else:
-            # Income start ages (only count if configured)
             ss_start_age = config.social_security_start_age if config.social_security_monthly else None
-            ss_annual = (config.social_security_monthly * 12) if config.social_security_monthly else 0
-
+            ss_monthly = config.social_security_monthly or 0
             pension_start_age = config.pension_start_age if config.pension_monthly else None
-            pension_annual = (config.pension_monthly * 12) if config.pension_monthly else 0
+            pension_monthly = config.pension_monthly or 0
+            health_monthly = config.healthcare_monthly_cost or 0
+            medicare_age = config.medicare_start_age or 65
 
             # Continuing income from sources (rental, dividends, work started in
             # retirement). Only count sources WITHOUT an end_date — they persist
             # through retirement. Sources with end_date (severance, unemployment,
             # temp rental) are temporary; working-years pay stops at retirement.
-            retirement_date = self._get_retirement_date(config)
-            continuing_annual = sum(
-                s.annual_amount for s in income_sources
+            # Rentals count at the plan's occupancy, like the pool engine.
+            occupancy = ca.get("rental_occupancy_rate", 1.0)
+            occupancy_match = ca.get("occupancy_source_match", []) or []
+
+            def _annual(src: IncomeSource) -> float:
+                haircut = (
+                    src.income_type.value == "rental" and occupancy < 1.0
+                    and (not occupancy_match
+                         or any(t.lower() in (src.name or "").lower() for t in occupancy_match))
+                )
+                return src.annual_amount * (occupancy if haircut else 1.0)
+
+            continuing_monthly = sum(
+                _annual(s) for s in income_sources
                 if s.end_date is None and not stops_at_retirement(s, retirement_date)
-            )
+            ) / 12.0
 
-            # Year-by-year PV of net withdrawals
+            property_sales = [x for x in (ca.get("property_sales") or []) if isinstance(x, dict)]
+
+            # Recurring cashflow events (a payment that ends, a stream that starts),
+            # by calendar month. One-offs stay out: see the docstring.
+            full_years = int(years_in_retirement)
+            tail = years_in_retirement - full_years
+            total_years = full_years + (1 if tail > 1e-9 else 0)
+            events = [cf for cf in await self._get_cashflow_events() if cf.is_recurring]
+            by_month, _ = build_cashflow_schedule(events, today, start_month + 12 * total_years)
+            event_net = {i: sum(amount for _label, amount in flows) for i, flows in by_month.items()}
+
+            monthly_budget_cents = annual_spending_cents / 12.0
             fire_number_cents = 0
-            for yr in range(years_in_retirement):
-                age = retirement_age + yr
+            for yr in range(total_years):
+                net_cents = 0.0
+                for k in range(12):
+                    age = start_age + yr + k / 12.0
+                    m = start_month + 12 * yr + k
+                    prop_spend, prop_income = plan_property_lines(property_sales, m, today, occupancy)
 
-                # Spending adjusted for retirement phase
-                yr_spending = annual_spending_cents * _spending_multiplier(age)
+                    spending = (monthly_budget_cents + prop_spend * 100) * _spending_multiplier(age)
+                    if health_monthly and age < medicare_age:
+                        spending += health_monthly
 
-                # Post-retirement income at this age
-                yr_income = continuing_annual
-                if ss_start_age and age >= ss_start_age:
-                    yr_income += ss_annual
-                if pension_start_age and age >= pension_start_age:
-                    yr_income += pension_annual
+                    income = continuing_monthly + prop_income * 100
+                    if ss_start_age and age >= ss_start_age:
+                        income += ss_monthly
+                    if pension_start_age and age >= pension_start_age:
+                        income += pension_monthly
+                    income += event_net.get(m, 0.0) * 100  # signed: an expense event adds to the need
 
-                net_withdrawal = max(0, yr_spending - yr_income)
+                    net_cents += spending - income
 
-                # Discount to retirement date (geometric real return)
+                # A year in surplus funds nothing else: floor at zero, as before.
+                weight = 1.0 if yr < full_years else tail
+                net_withdrawal = max(0.0, net_cents) * weight
+
+                # Discount to the start (geometric real return)
                 fire_number_cents += int(net_withdrawal / ((1 + real_return) ** yr))
 
             # PV of target legacy
@@ -627,6 +715,9 @@ class FireProjectionsEngine:
             accessible_net_worth=round(accessible, 2),
             accessible_progress_pct=round(accessible_progress, 1),
             net_worth_breakdown=breakdown,
+            discount_rate_pct=round(real_return * 100, 2),
+            horizon_age=config.life_expectancy,
+            from_age=round(float(start_age), 1),
         )
 
     async def _get_annual_spending(self, config: FireConfig) -> int:
@@ -2307,11 +2398,14 @@ class FireProjectionsEngine:
         ca = config.custom_assumptions or {}
         if config.healthcare_monthly_cost and self._compute_age(config, today) < (config.medicare_start_age or 65):
             monthly_burn += _cents_to_dollars(config.healthcare_monthly_cost)
+        # One rule with the pool engine and the FIRE number (plan_property_lines): a
+        # home carried on top adds its cost while held; a home ALREADY sold (closed, or
+        # its sale month reached) takes its in-budget cost off and puts any rent on.
+        # This card used to keep charging for a sold home.
         property_sales = [s for s in (ca.get("property_sales") or []) if isinstance(s, dict)]
-        for sale in property_sales:
-            _m = sale_offset(sale, today)
-            if not sale.get("in_base_burn", True) and (_m is None or _m > 0):  # held, or not yet sold
-                monthly_burn += float(sale.get("monthly_cost", 0) or 0)
+        prop_spend_now, _prop_income_now = plan_property_lines(
+            property_sales, 0, today, ca.get("rental_occupancy_rate", 1.0))
+        monthly_burn += prop_spend_now
 
         # SEPP/RRSP from config (inactive unless configured)
         sepp_cfg = (config.custom_assumptions or {}).get("sepp", {})
@@ -2390,8 +2484,20 @@ class FireProjectionsEngine:
 
         # Post-sale comparison (LEGACY single-property model: burn after selling the
         # primary property and switching to rent, with SEPP/RRSP draws running)
-        post_sale_burn = monthly_burn - miami_monthly_cost + miami_post_rent
-        post_sale_income = income_total - miami_rental_lost + sepp_monthly + rrsp_monthly
+        # Only meaningful while a primary-property sale is still AHEAD. Sold already
+        # (or never planned): the burn above is the after-sale burn, so nothing more
+        # comes off and the page drops the comparison.
+        if primary_sale is not None:
+            _offset = sale_offset(primary_sale, today)
+            primary_sale_ahead = _offset is not None and _offset > 0
+        else:
+            primary_sale_ahead = bool(miami_cfg)
+        if primary_sale_ahead:
+            post_sale_burn = monthly_burn - miami_monthly_cost + miami_post_rent
+            post_sale_income = income_total - miami_rental_lost + sepp_monthly + rrsp_monthly
+        else:
+            post_sale_burn = monthly_burn
+            post_sale_income = income_total + sepp_monthly + rrsp_monthly
         post_sale_deficit = post_sale_burn - post_sale_income
 
         # Upcoming cashflow events
@@ -2425,5 +2531,6 @@ class FireProjectionsEngine:
             post_sale_burn=round(post_sale_burn, 0),
             post_sale_income_total=round(post_sale_income, 0),
             post_sale_deficit=round(post_sale_deficit, 0),
+            primary_sale_ahead=primary_sale_ahead,
             upcoming_events=upcoming,
         )

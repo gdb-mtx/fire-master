@@ -83,6 +83,10 @@ export interface FireNumber {
   accessible_net_worth: number | null;
   accessible_progress_pct: number | null;
   net_worth_breakdown: NetWorthBreakdown | null;
+  /** How it was built: shortfalls from from_age to horizon_age, discounted at this real rate. */
+  discount_rate_pct?: number | null;
+  horizon_age?: number | null;
+  from_age?: number | null;
 }
 
 export interface ProjectionPoint {
@@ -316,6 +320,8 @@ export interface BridgeStatus {
   post_sale_burn: number;
   post_sale_income_total: number;
   post_sale_deficit: number;
+  /** false once the primary property is sold or no sale is planned: nothing to compare */
+  primary_sale_ahead?: boolean;
   upcoming_events: UpcomingEvent[];
 }
 

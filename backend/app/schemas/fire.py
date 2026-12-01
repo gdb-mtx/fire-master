@@ -228,6 +228,11 @@ class FireNumberResponse(BaseModel):
     accessible_net_worth: float | None = None
     accessible_progress_pct: float | None = None
     net_worth_breakdown: NetWorthBreakdown | None = None
+    # How the number was built: shortfalls from `from_age` to `horizon_age`,
+    # discounted at `discount_rate_pct` a year after inflation.
+    discount_rate_pct: float | None = None
+    horizon_age: int | None = None
+    from_age: float | None = None
 
 
 class WealthPoolPoint(BaseModel):
@@ -442,6 +447,9 @@ class BridgeStatus(BaseModel):
     post_sale_burn: float
     post_sale_income_total: float
     post_sale_deficit: float
+    # False once the primary property is sold (or no sale is planned): the three
+    # figures above then equal today's, and the page hides the comparison.
+    primary_sale_ahead: bool = True
     # Upcoming events
     upcoming_events: list[UpcomingEvent]
 

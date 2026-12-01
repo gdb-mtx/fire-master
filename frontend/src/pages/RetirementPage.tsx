@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import {
   useBridgeStatus,
@@ -10,6 +10,7 @@ import {
   useSpendingSensitivity,
 } from "../api/queries";
 import Layout from "../components/Layout";
+import InfoTip from "../components/InfoTip";
 import { formatCurrency as fmt, fmtCompact } from "../utils/formatting";
 import type { Milestone, SpendingSensitivity } from "../types/fire";
 import { fmtMonthYear } from "../utils/dates";
@@ -33,16 +34,19 @@ function StatCard({
   value,
   color,
   sub,
+  info,
 }: {
   label: string;
   value: string;
   color: string;
   sub?: string;
+  info?: ReactNode;
 }) {
   return (
     <div className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4 flex flex-col gap-1">
       <span className="text-xs uppercase tracking-wider text-[var(--text-secondary)]">
         {label}
+        {info && <InfoTip label={label}>{info}</InfoTip>}
       </span>
       <span
         className="text-2xl font-bold font-mono tracking-tight"
@@ -598,6 +602,7 @@ export default function RetirementPage() {
                         {bridge.monthly_deficit > 0 ? "-" : "+"}${Math.abs(bridge.monthly_deficit).toLocaleString()}
                       </span>
                     </div>
+                    {bridge.primary_sale_ahead !== false && (
                     <div className="mt-2 pt-2 border-t border-[var(--border)]">
                       <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)]">After primary property sale</span>
                       <div className="flex items-center justify-between mt-1">
@@ -607,6 +612,7 @@ export default function RetirementPage() {
                         </span>
                       </div>
                     </div>
+                    )}
                   </div>
                 ) : (
                   <div className="text-xs text-[var(--text-secondary)]">Loading...</div>
@@ -674,7 +680,22 @@ export default function RetirementPage() {
                     label="FIRE Number"
                     value={fmtCompact(fireNum.fire_number)}
                     color="var(--text-primary)"
-                    sub={`${fireNum.safe_withdrawal_rate}% SWR`}
+                    sub={
+                      fireNum.horizon_age != null && fireNum.from_age != null
+                        ? `covers age ${Math.floor(fireNum.from_age)} to ${fireNum.horizon_age}`
+                        : undefined
+                    }
+                    info={
+                      <>
+                        What has to be invested to pay for those years. Each year counts your
+                        budget, health insurance until Medicare, and every home as your plan
+                        treats it: its costs until it sells, rent after. Rental income, recurring
+                        income and Social Security are taken off. One-time money, such as a home
+                        sale or a payout, is not.
+                        {fireNum.discount_rate_pct != null &&
+                          ` Later years are discounted at ${fireNum.discount_rate_pct}% a year after inflation.`}
+                      </>
+                    }
                   />
                   <StatCard
                     label="Accessible Net Worth"

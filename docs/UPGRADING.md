@@ -31,7 +31,8 @@ docker compose exec backend uv run python ../scripts/upgrade_check.py
 
 ## December 2026 — after a home sale closes
 
-**In short:** two pages kept charging you for a home you had already sold.
+**In short:** two pages kept charging you for a home you had already sold, and the FIRE
+number left out most of a plan.
 
 - **Runway:** the Monthly Burn you type is taken as given once a sale is marked `closed`. It
   used to have the sold home's carrying cost subtracted again. Left empty, the burn is your
@@ -40,8 +41,18 @@ docker compose exec backend uv run python ../scripts/upgrade_check.py
 - **Retirement, Monthly Spending card:** a sold home is shown as sold and its cost is taken
   off the monthly total, so the total matches the projection above it.
 - **Retirement, budget field:** editing it no longer drops the page to its loading state.
+- **FIRE number:** it now counts health insurance until Medicare, each home as your plan
+  treats it (its costs until it sells, rent after), rentals at your plan's occupancy, and
+  recurring cashflow events. It used to be your budget minus undated income and Social
+  Security, nothing else. Once you are retired it covers the years still ahead, not the
+  years since your retirement date.
+- **Retirement, Monthly Cash Flow card:** a home already sold is out of the expenses, and
+  the "after primary property sale" line shows only while that sale is still ahead.
 
-No migration. Nothing changes unless a `property_sales` entry is marked `closed: true`.
+No migration. The Runway and card changes apply only when a `property_sales` entry is marked
+`closed: true`. The FIRE number moves for any plan with health insurance, property entries,
+an occupancy rate, recurring events, or a retirement date already passed; a plan with none
+of those reads exactly as before.
 
 ### What moves in your numbers
 
@@ -51,6 +62,8 @@ No migration. Nothing changes unless a `property_sales` entry is marked `closed:
 | **Runway, burn left empty, after a closed sale** | The full $3,000 came off the 90-day average for good, even once that average held none of the home's payments | Comes off in full in the sale month, two thirds a month later, nothing after 90 days |
 | **Runway, a sale still ahead** | (unchanged) | Unchanged: the home's cost comes off from its sale month, whatever the burn |
 | **Retirement, Monthly Spending total** | Kept a sold home's in-budget cost | Matches the projection's first month |
+| **FIRE number, readiness, progress bars** | $8,000/mo budget, $3,300 of rent, Social Security from 62: about **$580K**, though the plan also pays $1,550 of health insurance, carries a second home and sells the rental | The same plan: about **$1.8M**. Check yours against the Retirement page's projection |
+| **Retirement, Monthly Cash Flow expenses** | Still included a sold home | Sold homes are out; a home carried on top is in, as before |
 
 ### Decide these
 
@@ -69,6 +82,10 @@ Additive.
   (`cashflow.closed_sale_window_share`), 0 against `burn_override`; 0 against `income_override`.
 - **`GET /api/fire/spending-sensitivity`** `breakdown.properties[].closed` and
   `breakdown.sold_adjustment_monthly` (minus each sold home's in-budget cost, plus its rent after).
+- **`GET /api/fire/number`** gains `from_age`, `horizon_age`, `discount_rate_pct` (how the
+  number was built). `safe_withdrawal_rate` is still returned; the number never used it.
+- **`GET /api/fire/bridge-status`** gains `primary_sale_ahead`; `monthly_burn` honors closed sales.
+- One rule for a plan's properties at a point in time: `fire_projections.plan_property_lines()`.
 
 ### Undo
 

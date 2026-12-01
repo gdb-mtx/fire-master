@@ -361,3 +361,31 @@ class TestReadinessEvents:
         ev = _event("Rent", "income", 300_000, date(2026, 1, 1), recurring=True, recurrence="monthly")  # stable $36K
         r = await self._readiness([ev], sources=[side])
         assert r.breakdown.income_stability == 50.0
+
+
+class TestBridgeAfterASaleCloses:
+    """A home already sold is out of the Monthly Cash Flow card (Nov 2026): its
+    in-budget cost off, its rent on, and no "after the sale" comparison left."""
+
+    CONDO = {"key": "condo", "re_bucket": "primary", "monthly_cost": 4_000, "post_sale_rent": 1_500,
+             "in_base_burn": True, "sale_date": "2027-06"}
+
+    @staticmethod
+    def _cfg(sale):
+        return {"custom_assumptions": {"property_sales": [sale]}}
+
+    async def test_sale_still_ahead_keeps_the_comparison(self, frozen_today):
+        r = await TestBridgeEvents._bridge([], **self._cfg(self.CONDO))
+        assert (r.monthly_burn, r.primary_sale_ahead) == (10_000, True)
+        assert r.post_sale_burn == 10_000 - 4_000 + 1_500
+
+    async def test_closed_sale_is_already_in_the_burn(self, frozen_today):
+        r = await TestBridgeEvents._bridge([], **self._cfg({**self.CONDO, "sale_date": "2026-02", "closed": True}))
+        assert r.monthly_burn == 10_000 - 4_000 + 1_500   # was 10,000: still charging for the condo
+        assert r.primary_sale_ahead is False
+        assert r.post_sale_burn == r.monthly_burn          # nothing comes off twice
+
+    async def test_a_held_home_has_no_sale_to_compare(self, frozen_today):
+        held = {k: v for k, v in self.CONDO.items() if k != "sale_date"}
+        r = await TestBridgeEvents._bridge([], **self._cfg(held))
+        assert (r.monthly_burn, r.primary_sale_ahead) == (10_000, False)
