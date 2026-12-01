@@ -59,7 +59,9 @@ export interface ScenarioSale {
   proceeds_to: string;
   burn_change: number;
   income_change: number;
-  closed?: boolean; // the sale already happened: no proceeds, changes apply now
+  /** The sale already happened: no proceeds. burn_change / income_change are what is
+   *  still applied: a shrinking share against the 90-day burn, 0 against a typed one. */
+  closed?: boolean;
 }
 
 export interface RunwayResponse {

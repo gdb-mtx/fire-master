@@ -105,3 +105,61 @@ async def test_runway_keeps_a_closed_entry_even_without_a_date():
                       AsyncMock(return_value=config)):
         sales, _, _ = await CashflowEngine(db)._get_plan_sales()
     assert [s["key"] for s in sales] == ["condo"]
+
+
+# ── The Runway and a burn the user typed (Nov 2026) ───────────────────────────
+# A closed sale is already in what the user sees today. Its cost comes off the
+# TRAILING burn only, and only while the 90-day window still holds its payments.
+
+from app.engines.cashflow import TRAILING_DAYS, closed_sale_window_share  # noqa: E402
+
+SOLD_IN_MAY = {**CONDO_SALE, "sale_date": "2026-05", "closed": True}  # cost 2,000, rent after 500
+
+
+def test_window_share_shrinks_to_zero_over_ninety_days():
+    assert closed_sale_window_share(SOLD_IN_MAY, date(2026, 5, 20)) == 1.0   # sale month: all of it
+    assert closed_sale_window_share(SOLD_IN_MAY, date(2026, 5, 31)) == 1.0
+    assert closed_sale_window_share(SOLD_IN_MAY, date(2026, 6, 30)) == pytest.approx(60 / TRAILING_DAYS)
+    assert closed_sale_window_share(SOLD_IN_MAY, date(2026, 7, 30)) == pytest.approx(30 / TRAILING_DAYS)
+    assert closed_sale_window_share(SOLD_IN_MAY, date(2026, 8, 29)) == 0.0   # window is past the home
+    assert closed_sale_window_share(SOLD_IN_MAY, date(2027, 1, 1)) == 0.0
+    # No date: nothing to measure against, so the window is trusted as it stands.
+    assert closed_sale_window_share({"key": "condo", "closed": True, "monthly_cost": 2_000}, date(2026, 6, 1)) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_runway_takes_a_typed_burn_as_given_after_a_closed_sale():
+    """The saved-default bug: 13,000 typed AFTER the sale ran as 13,000 minus the sold home."""
+    db = _mock_db_for_runway(cash_cents=50_000_00, trailing_income_cents=0, sources=[], events=[])
+    r = await _engine(db, sales=[SOLD_IN_MAY]).project_runway(
+        months=3, today=FIRST_OF_MONTH, burn_override=4_000, income_override=1_500)
+    assert [p.expenses for p in r.projection] == [pytest.approx(4_000)] * 3
+    assert [p.income for p in r.projection] == [pytest.approx(1_500)] * 3
+    [s] = r.scenario_sales
+    assert (s.closed, s.burn_change, s.income_change, s.net_proceeds) == (True, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_runway_trailing_burn_sheds_a_closed_sale_only_while_the_window_holds_it():
+    def run(today):
+        db = _mock_db_for_runway(cash_cents=50_000_00, trailing_income_cents=0, sources=[], events=[])
+        return _engine(db, sales=[SOLD_IN_MAY]).project_runway(months=3, today=today)
+
+    # Jun 1: 89 of the window's 90 days are from before the home stopped costing.
+    june = await run(FIRST_OF_MONTH)
+    share = 89 / TRAILING_DAYS
+    assert june.projection[1].expenses == pytest.approx(5_000 + (500 - 2_000) * share, abs=0.01)
+    # Sept 1: the window is all after the sale — the trailing 5,000 already IS life without it.
+    sept = await run(date(2026, 9, 1))
+    assert sept.projection[1].expenses == pytest.approx(5_000)
+    assert sept.scenario_sales[0].burn_change == 0.0
+
+
+@pytest.mark.asyncio
+async def test_runway_future_sale_still_comes_off_a_typed_burn():
+    """Unchanged: a typed burn is today's all-in spending, the unsold home included."""
+    db = _mock_db_for_runway(cash_cents=50_000_00, trailing_income_cents=0, sources=[], events=[])
+    r = await _engine(db, sales=[CONDO_SALE]).project_runway(   # sells 2026-09 (row 3)
+        months=5, today=FIRST_OF_MONTH, burn_override=4_000)
+    assert r.projection[2].expenses == pytest.approx(4_000)
+    assert r.projection[3].expenses == pytest.approx(4_000 - 2_000 + 500)

@@ -29,6 +29,53 @@ docker compose exec backend uv run python ../scripts/upgrade_check.py
 
 ---
 
+## December 2026 — after a home sale closes
+
+**In short:** two pages kept charging you for a home you had already sold.
+
+- **Runway:** the Monthly Burn you type is taken as given once a sale is marked `closed`. It
+  used to have the sold home's carrying cost subtracted again. Left empty, the burn is your
+  last 90 days, and the sold home's cost now comes off only for the part of those 90 days in
+  which you were still paying for it.
+- **Retirement, Monthly Spending card:** a sold home is shown as sold and its cost is taken
+  off the monthly total, so the total matches the projection above it.
+- **Retirement, budget field:** editing it no longer drops the page to its loading state.
+
+No migration. Nothing changes unless a `property_sales` entry is marked `closed: true`.
+
+### What moves in your numbers
+
+| Where | Before | After |
+|---|---|---|
+| **Runway, a burn you typed or saved, after a closed sale** | $9,000 typed, sold home cost $3,000: ran as **$6,000/mo** | Runs as **$9,000/mo** |
+| **Runway, burn left empty, after a closed sale** | The full $3,000 came off the 90-day average for good, even once that average held none of the home's payments | Comes off in full in the sale month, two thirds a month later, nothing after 90 days |
+| **Runway, a sale still ahead** | (unchanged) | Unchanged: the home's cost comes off from its sale month, whatever the burn |
+| **Retirement, Monthly Spending total** | Kept a sold home's in-budget cost | Matches the projection's first month |
+
+### Decide these
+
+- **If you have a closed sale and a saved Runway burn,** open the Runway and check the burn is
+  what you spend now, all in. It is no longer reduced for you.
+- **Consider taking the sold home out of your budget number** (Settings): lower target
+  spending by its cost and set the entry's `monthly_cost` to 0. The projection is the same
+  either way; the number then reads as what you spend.
+
+### For agents: API changes
+
+Additive.
+
+- **`GET /api/cashflow/runway`** `scenario_sales[].burn_change` / `income_change` are what
+  the projection APPLIES. For a closed sale: the trailing burn's shrinking share
+  (`cashflow.closed_sale_window_share`), 0 against `burn_override`; 0 against `income_override`.
+- **`GET /api/fire/spending-sensitivity`** `breakdown.properties[].closed` and
+  `breakdown.sold_adjustment_monthly` (minus each sold home's in-budget cost, plus its rent after).
+
+### Undo
+
+None needed: a typed burn can be changed on the page.
+
+---
+
 ## November 2026 — three fixes from bug reports
 
 **In short:**

@@ -39,6 +39,30 @@ def _cents_to_dollars(cents: int) -> float:
     return float(cents) / 100
 
 
+def closed_sale_window_share(sale: dict, today: date) -> float:
+    """Share of the trailing-burn window in which a CLOSED sale's home was still
+    being paid for.
+
+    The trailing burn is a 90-day average. Right after a closing it still holds
+    the sold home's payments in full; ninety days later it holds none. The
+    correction for that home has to shrink the same way — applied in full for
+    good, it kept subtracting a cost the average no longer contained.
+    Month-granular: the home counts as paid for through the end of its
+    `sale_date` month. No `sale_date` → 0.0: the window is trusted as it stands
+    (a burn that may run high for a few weeks, never one that runs low for good).
+    """
+    if not sale.get("sale_date"):
+        return 0.0
+    offset = resolve_month_offset(sale, "sale_date", "sale_month", today, clamp=False)
+    if offset is None:
+        return 0.0
+    sale_month = today.replace(day=1) + relativedelta(months=offset)
+    last_paid_day = sale_month + relativedelta(months=1) - timedelta(days=1)
+    window_start = today - timedelta(days=TRAILING_DAYS)
+    paid_days = (min(last_paid_day, today) - window_start).days
+    return max(0.0, min(1.0, paid_days / TRAILING_DAYS))
+
+
 class CashflowEngine:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -236,12 +260,23 @@ class CashflowEngine:
         the same schedule the Retirement engines use). A full month here
         double-counted the part of the month already spent.
 
+        The burn is ALL-IN as of today: every home still owned, health
+        insurance, everything. Nothing is added on top of it but dated events.
+
         PROPERTY SALES come from the active plan (scenario or base config): each
         pinned property_sales entry lands its net proceeds in its month (the
         same formula as the Retirement engine) and, from then on, removes its
         carrying cost from the burn, adds any post-sale rent, and stops its
         rental income. A hand-made "… Sale Proceeds" income event the entry
         names in suppress_cashflow_match is dropped — the plan owns that sale.
+
+        A CLOSED sale is already in the numbers the user sees today, so it
+        changes only a baseline that still remembers the home: the TRAILING
+        burn, by the share of its 90-day window the home was still paid for
+        (closed_sale_window_share), and MODELED income, whose source may still
+        be listed. A burn or income the user typed is taken as given — a saved
+        burn of 13,000 once ran as 7,114 because the sold home's cost came off
+        it again.
         """
         from app.engines.fire_projections import (
             build_cashflow_schedule,
@@ -301,6 +336,14 @@ class CashflowEngine:
             m = 0 if closed else resolve_month_offset(sale, "sale_date", "sale_month", today)
             if m >= months:
                 continue
+            burn_change = (float(sale.get("post_sale_rent", 0) or 0)
+                           - float(sale.get("monthly_cost", 0) or 0))
+            income_change = -float(sale.get("monthly_income", 0) or 0)
+            if closed:
+                burn_change = (0.0 if burn_override is not None
+                               else burn_change * closed_sale_window_share(sale, today))
+                if income_override is not None:
+                    income_change = 0.0
             sales.append(ScenarioSale(
                 key=str(sale.get("key", "property")),
                 month=(start_month + relativedelta(months=m)).strftime("%Y-%m"),
@@ -308,9 +351,8 @@ class CashflowEngine:
                 net_proceeds=0.0 if closed else round(property_sale_net_proceeds(sale, m, re_appreciation), 2),
                 closed=closed,
                 proceeds_to=str(sale.get("proceeds_to", "taxable")),
-                burn_change=round(float(sale.get("post_sale_rent", 0) or 0)
-                                  - float(sale.get("monthly_cost", 0) or 0), 2),
-                income_change=-round(float(sale.get("monthly_income", 0) or 0), 2),
+                burn_change=round(burn_change, 2),
+                income_change=round(income_change, 2),
             ))
 
         projection: list[MonthlyProjectionPoint] = []

@@ -88,9 +88,13 @@ class ScenarioSale(BaseModel):
     month_index: int  # row index in the projection
     net_proceeds: float  # lands in this month (same formula as the Retirement engine)
     proceeds_to: str  # where the Retirement engine routes it ("taxable" / "cash")
-    burn_change: float  # per month from the sale on: post-sale rent − carrying cost
-    income_change: float  # per month from the sale on: the property's rental income stops
-    closed: bool = False  # sale already happened: no proceeds (they're in the balance), changes apply now
+    # What the Runway APPLIES per month from the sale on. Future sale: post-sale rent −
+    # carrying cost, and the property's rental income stops. Closed sale: only what the
+    # baseline still remembers — the trailing burn's shrinking share, modeled income;
+    # 0 against a burn / income the user typed.
+    burn_change: float
+    income_change: float
+    closed: bool = False  # sale already happened: no proceeds (they're in the balance)
 
 
 class RunwayResponse(BaseModel):

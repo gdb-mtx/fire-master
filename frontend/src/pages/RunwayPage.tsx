@@ -25,7 +25,8 @@ import { formatCurrency, fmtAxis, fmtCompact } from "../utils/formatting";
 import { TOOLTIP_STYLE } from "../utils/theme";
 import { useEventMarkers } from "../components/charts/EventMarkers";
 import type { EventMarkerGroup } from "../components/charts/EventMarkers";
-import type { CashflowEvent, CashflowEventCreate } from "../types/cashflow";
+import InfoTip from "../components/InfoTip";
+import type { CashflowEvent, CashflowEventCreate, ScenarioSale } from "../types/cashflow";
 import type { FireConfig } from "../types/fire";
 import { fmtDate, fmtMonthYear, parseLocalDate, todayISO } from "../utils/dates";
 
@@ -534,6 +535,18 @@ function EventsList({
 /* ------------------------------------------------------------------ */
 /*  Main Page                                                          */
 /* ------------------------------------------------------------------ */
+/** One plan sale as the projection applies it: the cash it lands and what it does
+ *  to monthly spending. A sale already closed lands nothing; it only still trims the
+ *  90-day spending figure while that window remembers the home. */
+function saleSummary(s: ScenarioSale): string {
+  const name = s.key.replace(/_/g, " ");
+  const perMonth = s.burn_change
+    ? `spending ${s.burn_change < 0 ? "−" : "+"}${formatCurrency(Math.abs(s.burn_change))}/mo`
+    : "";
+  if (s.closed) return perMonth ? `${name} sold (${perMonth} off the 90-day figure)` : `${name} sold`;
+  return `${name} ${fmtMonthYear(s.month)} (+${fmtCompact(s.net_proceeds)} → ${s.proceeds_to}${perMonth ? `, then ${perMonth}` : ""})`;
+}
+
 export default function RunwayPage() {
   const { data: fireConfig } = useFireConfig();
 
@@ -798,7 +811,10 @@ export default function RunwayPage() {
                 onKeyDown={(e) => e.key === "Enter" && commitIncome()}
                 placeholder="From income sources"
               />
-              <span className="text-[10px] text-[var(--text-secondary)] mt-0.5 block whitespace-nowrap">
+              <span
+                className="text-[10px] text-[var(--text-secondary)] mt-0.5 block truncate"
+                title={`Income sources: ${formatCurrency(runway.modeled_income ?? runway.monthly_income)}/mo · received last 90d: ${formatCurrency(runway.trailing_income)}/mo`}
+              >
                 Income sources: {formatCurrency(runway.modeled_income ?? runway.monthly_income)}/mo
                 {" · "}received last 90d: {formatCurrency(runway.trailing_income)}/mo
               </span>
@@ -806,6 +822,13 @@ export default function RunwayPage() {
             <div>
               <label className="block text-xs text-[var(--text-secondary)] mb-1">
                 Monthly Burn ($)
+                <InfoTip label="Monthly Burn">
+                  Everything you spend in a month as of today, all in: every home you still own,
+                  health insurance, the rest. Leave it empty to use your last 90 days. The
+                  projection changes it for two things only: a home your plan sells later takes
+                  its cost off from that month, and dated events are added in their month. A home
+                  already sold is never subtracted from a number you type here.
+                </InfoTip>
               </label>
               <input
                 type="number"
@@ -816,7 +839,10 @@ export default function RunwayPage() {
                 onKeyDown={(e) => e.key === "Enter" && commitBurn()}
                 placeholder="Use trailing average"
               />
-              <span className="text-[10px] text-[var(--text-secondary)] mt-0.5 block whitespace-nowrap">
+              <span
+                className="text-[10px] text-[var(--text-secondary)] mt-0.5 block truncate"
+                title={`Trailing 90d: ${formatCurrency(runway.trailing_burn)}/mo${excludedPerMonth > 0 ? ` · excl. ${formatCurrency(excludedPerMonth)}/mo planned events` : ""}`}
+              >
                 Trailing 90d: {formatCurrency(runway.trailing_burn)}/mo
                 {excludedPerMonth > 0 && ` · excl. ${formatCurrency(excludedPerMonth)}/mo planned events`}
               </span>
@@ -906,9 +932,7 @@ export default function RunwayPage() {
               {!!runway.scenario_sales?.length && (
                 <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
                   Property sales from {runway.scenario_name ? `scenario "${runway.scenario_name}"` : "your plan"}:{" "}
-                  {runway.scenario_sales
-                    .map((s) => `${s.key.replace(/_/g, " ")} ${fmtMonthYear(s.month)} (+${fmtCompact(s.net_proceeds)} → ${s.proceeds_to})`)
-                    .join(" · ")}
+                  {runway.scenario_sales.map(saleSummary).join(" · ")}
                 </p>
               )}
             </div>
