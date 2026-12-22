@@ -123,6 +123,7 @@ export interface SpendingSensitivityPoint {
   monthly_spending: number;
   total_at_end: number;
   cash_zero_month: number | null;
+  paid_until?: PaidUntil | null;
 }
 
 export interface PropertyCostLine {
@@ -232,6 +233,42 @@ export interface WealthPoolPoint {
   sepp_draw?: number; // the 72(t) payment inside ira_draw
   cash_cushion?: number; // cash target this month; 0 when no cushion is set
   cash_invested?: number; // cash above the cushion moved to the brokerage
+  tax_paid?: number; // last year's income tax, paid this month (April); inside event_expense
+}
+
+/** One calendar year's income tax and what it was on. Paid the April after. */
+export interface ProjectionTaxYear {
+  year: number;
+  federal: number;
+  state: number;
+  total: number;
+  pretax_withdrawals: number;
+  rrif: number;
+  social_security: number;
+  gains: number;
+  interest: number;
+}
+
+/** One dollar figure the projection starts from, and where it came from. */
+export interface ProjectionInput {
+  key: string;
+  label: string;
+  value: number;
+  source: "live" | "typed";
+  unit: string; // "" = once or a balance; else per "month" | "quarter" | "year"
+  detail: string;
+  accounts: string[];
+  changed_on: string | null; // live: the day the balance last moved
+}
+
+/** The age the bills are paid until, at one cautious growth rate for everything. */
+export interface PaidUntil {
+  age: number | null; // null = past horizon_age
+  date: string | null;
+  horizon_age: number;
+  growth: number;
+  taxes_on: boolean;
+  short_months: number;
 }
 
 export interface ProjectionMilestone {
@@ -278,6 +315,10 @@ export interface WealthPoolProjection {
   cash_rule?: CashRule | null;
   milestones?: ProjectionMilestone[];
   assumptions?: ProjectionAssumption[];
+  taxes_on?: boolean; // income tax on withdrawals (projection.withdrawal_taxes)
+  tax_years?: ProjectionTaxYear[];
+  paid_until?: PaidUntil | null;
+  inputs?: ProjectionInput[];
 }
 
 export interface Milestone {

@@ -292,6 +292,36 @@ in the log. The Retirement page's assumption list says which one is in use.
 `rrsp.return_rate` is the REAL yearly growth on what is still inside the RRSP/RRIF. Unset = none,
 which understates it for as long as the draws are put off.
 
+The same key on a `property_sales` entry reads the home's value from the asset accounts in those
+roles and its loan from the debts, for the Retirement page and the Runway alike. A cashflow event
+linked to an account can follow it too (`amount_from_account`): a 0% card due in one payment is worth
+what is owed today, not what was owed when the event was typed. `inputs` in the response lists every
+starting figure as live or typed, and the day each live one last changed.
+
+### Income tax on withdrawals (opt-in, Dec 2026)
+
+`projection.withdrawal_taxes: true` makes the pool engine pay income tax. Each calendar year it adds
+up what was taxable, works out the bill (`engines/withdrawal_tax.py`) and pays it the next April out of
+the same waterfall, so the withdrawal that pays a tax bill is itself taxed a year later.
+
+| Money | Taxed as |
+| --- | --- |
+| IRA and 401(k) withdrawals, 72(t), required withdrawals | ordinary income |
+| RRSP/RRIF | ordinary income on the gross, less a credit for `rrsp.withholding_rate` |
+| Social Security | none, half or 85%; its thresholds shrink in real terms because the law never indexes them |
+| Brokerage sales | the profit only. Basis starts at `tax.cost_basis_pct`, rises with new money, and erodes with inflation |
+| Interest | ordinary, on the nominal amount |
+| Rent, cashflow events, home sales | not here: a sale's tax is taken from its proceeds |
+
+State tax: Oregon by its own schedule, any other state by the flat `tax.state_tax_rate`. Not modeled:
+the 3.8% investment tax, dividends, itemized deductions. Add a state in `STATES`, with its source.
+
+### Paid until (Dec 2026)
+
+The headline run uses the plan's usual growth. `paid_until` runs the same engine again to 95 with every
+account at one cautious real rate (`projection.cautious_growth`, default 3.5%, about the worst 36 years
+since 1928 for 70% US stocks and 30% bonds) and reports the age the bills stop being paid.
+
 ## Known Inconsistency: Dual Cash Runway Calculations
 
 Two modules compute cash runway with different assumptions — they can give different answers:

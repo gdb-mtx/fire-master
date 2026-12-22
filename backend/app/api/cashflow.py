@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.engines.cashflow import CashflowEngine
+from app.engines.live_inputs import attach_live_event_amounts
 from app.models.cashflow_event import CashflowEvent
 from app.schemas.cashflow import (
     CashflowEventCreate,
@@ -29,8 +30,9 @@ async def list_events(
     q = select(CashflowEvent).order_by(CashflowEvent.date)
     if status:
         q = q.where(CashflowEvent.status == status)
-    result = await db.execute(q)
-    return result.scalars().all()
+    events = list((await db.execute(q)).scalars().all())
+    await attach_live_event_amounts(db, events)
+    return events
 
 
 @router.post("/events", response_model=CashflowEventResponse)
@@ -52,10 +54,12 @@ async def create_event(
         category=data.category,
         linked_account_id=data.linked_account_id,
         notes=data.notes,
+        custom_data={"amount_from_account": True} if data.amount_from_account else None,
     )
     db.add(event)
     await db.commit()
     await db.refresh(event)
+    await attach_live_event_amounts(db, [event])
     return event
 
 
@@ -77,11 +81,15 @@ async def update_event(
     if "amount" in update_data:
         update_data["amount_cents"] = int(round(update_data.pop("amount") * 100))
 
+    follows = update_data.pop("amount_from_account", None)
+    if follows is not None:
+        event.custom_data = {**(event.custom_data or {}), "amount_from_account": follows}
     for field, value in update_data.items():
         setattr(event, field, value)
 
     await db.commit()
     await db.refresh(event)
+    await attach_live_event_amounts(db, [event])
     return event
 
 

@@ -46,6 +46,11 @@ class CashflowEvent(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     custom_data: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
+    @property
+    def amount_from_account(self) -> bool:
+        """The amount follows the linked account's balance (engines/live_inputs.py)."""
+        return bool((self.custom_data or {}).get("amount_from_account"))
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )

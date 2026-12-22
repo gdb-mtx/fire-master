@@ -20,6 +20,9 @@ class CashflowEventCreate(BaseModel):
     status: str = "planned"
     category: str | None = None
     linked_account_id: UUID | None = None
+    # The amount follows the linked account's balance (a 0% card paid off in one go).
+    # `amount` stays stored and is used if the account goes away.
+    amount_from_account: bool = False
     notes: str | None = None
 
 
@@ -35,6 +38,7 @@ class CashflowEventUpdate(BaseModel):
     status: str | None = None
     category: str | None = None
     linked_account_id: UUID | None = None
+    amount_from_account: bool | None = None
     notes: str | None = None
 
 
@@ -51,13 +55,16 @@ class CashflowEventResponse(BaseModel):
     status: str = "planned"
     category: str | None = None
     linked_account_id: UUID | None = None
+    amount_from_account: bool = False
+    live_amount_cents: int | None = None  # the linked account's balance, when the amount follows it
     notes: str | None = None
     created_at: _dt.datetime | None = None
 
     @computed_field
     @property
     def amount(self) -> float:
-        return self.amount_cents / 100
+        """What projections use: the live amount when the event follows an account."""
+        return (self.amount_cents if self.live_amount_cents is None else self.live_amount_cents) / 100
 
     model_config = {"from_attributes": True}
 

@@ -2,7 +2,7 @@
 // years, and every sentence on the page. Pure functions only; the charts draw
 // what this computes and never invent a number or a word.
 
-import type { ProjectionMilestone, WealthPoolPoint, WealthPoolProjection } from "../../types/fire";
+import type { PaidUntil, ProjectionMilestone, WealthPoolPoint, WealthPoolProjection } from "../../types/fire";
 import {
   capitalize, clip, listJoin, money, monthName, numberWord, plural, tidyLabel, wholeAge,
 } from "./format";
@@ -43,7 +43,9 @@ export interface Row {
   home: number;
   priv: number;
   total: number;
-  spend: number; // spending + every outflow event
+  spend: number; // spending + every outflow event + the April tax bill
+  reg: number; // spending alone: budget, homes, health insurance
+  tax: number; // last year's income tax, paid this month (inside spend)
   inc: number; // income sources + recurring events + cash interest
   ss: number;
   one: number; // one-time money into cash
@@ -90,6 +92,8 @@ export function toRows(p: WealthPoolProjection): Row[] {
       priv: x.illiquid,
       total: x.total,
       spend: x.expenses + evOut,
+      reg: x.expenses,
+      tax: n(x.tax_paid),
       inc: regular + (evIn - one) + x.cash_interest,
       ss,
       one,
@@ -124,6 +128,7 @@ export interface YearRow {
   m1: number;
   n: number;
   spend: number;
+  tax: number;
   inc: number;
   ss: number;
   one: number;
@@ -146,12 +151,12 @@ export function toYears(rows: Row[]): YearRow[] {
     const y = Number(r.d.slice(0, 4));
     let t = by.get(y);
     if (!t) {
-      t = { y, a: r.a, m0: r.m, m1: r.m, n: 0, spend: 0, inc: 0, ss: 0, one: 0, ira: 0, sepp: 0,
+      t = { y, a: r.a, m0: r.m, m1: r.m, n: 0, spend: 0, tax: 0, inc: 0, ss: 0, one: 0, ira: 0, sepp: 0,
         rrif: 0, brk: 0, fromCash: 0, toCash: 0, unpaid: 0, repaid: 0, invested: 0, dCash: 0, dBelow: 0, end: r };
       by.set(y, t);
     }
     t.n++; t.m1 = r.m; t.end = r;
-    t.spend += r.spend; t.inc += r.inc; t.ss += r.ss; t.one += r.one; t.ira += r.fIra;
+    t.spend += r.spend; t.tax += r.tax; t.inc += r.inc; t.ss += r.ss; t.one += r.one; t.ira += r.fIra;
     t.sepp += r.sepp; t.rrif += r.fRrif; t.brk += r.fBrk; t.invested += r.invested;
     t.dCash += r.toCash - r.fromCash; t.dBelow += r.repaid - r.unpaid;
   }
@@ -198,6 +203,8 @@ export interface Plan {
   openAllIras: boolean;
   age59Month: number; // month of 59½; 0 once past
   iraAOpenMonth: number | null; // the 72(t) account takes extra withdrawals from here; null = never
+  taxesOn: boolean; // income tax on withdrawals is paid out of the plan
+  paidUntil: PaidUntil | null; // the second, cautious run
 }
 
 export function toPlan(name: string, proj: WealthPoolProjection): Plan {
@@ -253,6 +260,8 @@ export function toPlan(name: string, proj: WealthPoolProjection): Plan {
     openAllIras: !!rule?.open_all_iras,
     age59Month: rule?.age_59_5_month ?? 0,
     iraAOpenMonth: rule?.ira_a_open_month ?? null,
+    taxesOn: !!proj.taxes_on,
+    paidUntil: proj.paid_until ?? null,
   };
 }
 
@@ -406,6 +415,7 @@ export interface Fact {
   value: string;
   label: string;
   tone?: "bad" | "good";
+  info?: { title: string; text: string }; // the definition, behind an "i"
 }
 
 export interface VerdictWords {
@@ -413,6 +423,28 @@ export interface VerdictWords {
   headline: string;
   sub: string;
   facts: Fact[];
+}
+
+const pct = (rate: number) => `${Math.round(rate * 1000) / 10}%`;
+export const paidUntilValue = (u: PaidUntil) => (u.age == null ? `Past ${u.horizon_age}` : `Age ${wholeAge(u.age)}`);
+
+/** "Paid until": the plan run again with every account growing at one cautious rate. */
+function paidUntilFact(u: PaidUntil, compare: Plan | null): Fact {
+  const other = compare?.paidUntil;
+  return {
+    value: paidUntilValue(u),
+    label: `is how long the bills are paid if savings grow only ${pct(u.growth)} a year${u.taxes_on ? ", after tax" : ", before tax"}.` +
+      (other ? ` ${compare!.name}: ${other.age == null ? `past ${other.horizon_age}` : wholeAge(other.age)}.` : ""),
+    info: {
+      title: "Paid until",
+      text: `The same plan run a second time, with every account growing ${pct(u.growth)} a year after inflation instead of its usual rate. ` +
+        (u.growth === 0.035 ? "That is about what the worst 36 years since 1928 gave a mix of 70% US stocks and 30% bonds. " : "") +
+        (u.age == null ? `The bills are still being paid at ${u.horizon_age}, where it stops looking.`
+          : `The bills stop being paid in full in ${monthName(u.date ?? "2000-01")}.`) +
+        (u.short_months > 0 ? ` Before that, cash runs short in ${plural(u.short_months, "month")}, then recovers.` : "") +
+        " The rest of this page uses the usual growth rates.",
+    },
+  };
 }
 
 function restPhrase(r: Row): string {
@@ -507,6 +539,8 @@ export function verdictWords(p: Plan, compare: Plan | null): VerdictWords {
       tone: low.cash < 0 ? "bad" : undefined,
     });
   }
+
+  if (p.paidUntil) facts.unshift(paidUntilFact(p.paidUntil, compare));
 
   const now = p.rows[0];
   if (p.cushionOn) {
@@ -618,6 +652,8 @@ export function sourcesAnswer(p: Plan): string {
     ? `Most of it goes unpaid. Over ${span} you spend ${money(total)}: ${money(unpaid)} of bills can't be paid; ${paid}.`
     : `Most of it comes from ${top[0][0]}. Over ${span} you spend ${money(total)}: ${paid}` +
       (unpaid > 500 ? `; ${money(unpaid)} of bills can't be paid.` : ".");
+  const tax = ten.reduce((t, y) => t + y.tax, 0);
+  if (tax > 500) text += ` Income tax is ${money(tax)} of the spending.`;
   const ssStart = p.years.find((y) => y.ss > 0);
   if (ssStart && p.years[0].ss === 0) text += ` Social Security starts in ${ssStart.y}, at ${money(ssStart.ss)} that year.`;
   return text;
@@ -673,6 +709,7 @@ export function bridgeStory(p: Plan, r: Row): { text: string; bad: boolean } {
     bits.push(a > 0 ? `${tidyLabel(x.label)} adds ${money(a)} to cash.` : `${tidyLabel(x.label)} takes ${money(-a)}.`);
   }
   for (const x of here.filter((x) => x.kind === "draw" || x.kind === "age")) bits.push(milestoneWords(p, x));
+  if (r.tax > 50) bits.push(`${money(r.tax)} of income tax on last year is due.`);
   if (atZero(r)) {
     bits.push(`You spend ${money(r.spend)}. Cash is ${repaidOf(r) > 1 ? "back " : ""}at $0, so savings pay what income doesn't: ${payWords(r)}.`);
   } else if (repaidOf(r) > 1) {
@@ -706,7 +743,7 @@ export function bridgeStory(p: Plan, r: Row): { text: string; bad: boolean } {
 export function sourcesStory(p: Plan, t: YearRow): string {
   const parts = SOURCE_ORDER.filter((k) => k !== "unpaid").map((k) => [k, sourceValue(t, k)] as [SourceKey, number])
     .filter((x) => x[1] > 50).sort((a, b) => b[1] - a[1]);
-  let s = `You spend ${money(t.spend)}.`;
+  let s = `You spend ${money(t.spend)}${t.tax > 50 ? `, ${money(t.tax)} of it income tax on the year before` : ""}.`;
   if (parts.length) {
     s += ` The most comes from ${sourceWord(p, parts[0][0])} (${money(parts[0][1])})` +
       (parts[1] ? `, then ${sourceWord(p, parts[1][0])} (${money(parts[1][1])}).` : ".");

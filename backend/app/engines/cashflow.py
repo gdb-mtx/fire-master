@@ -15,6 +15,7 @@ from app.models.fire_config import FireConfig
 from app.models.income_source import IncomeSource
 from app.models.transaction import Transaction
 from app.engines.earned_income import stops_at_retirement
+from app.engines.live_inputs import attach_live_event_amounts, live_sale_entries, roles_of
 from app.engines.plan_months import is_closed, resolve_month_offset
 from app.engines.event_matching import (
     DATE_WINDOW_DAYS,
@@ -202,7 +203,9 @@ class CashflowEngine:
             .where(CashflowEvent.status.in_(["planned", "confirmed", "completed"]))
             .order_by(CashflowEvent.date)
         )
-        return list(result.scalars().all())
+        events = list(result.scalars().all())
+        await attach_live_event_amounts(self.db, events)
+        return events
 
     async def _get_plan_sales(self) -> tuple[list[dict], float, str | None]:
         """Pinned property sales from the ACTIVE plan (scenario or base config).
@@ -221,6 +224,11 @@ class CashflowEngine:
             s for s in (ca.get("property_sales") or [])
             if isinstance(s, dict) and (s.get("sale_date") or is_closed(s))
         ]
+        if any(roles_of(s) for s in sales):
+            accounts = (await self.db.execute(
+                select(Account).where(Account.include_in_net_worth == True)
+            )).scalars().all()
+            sales = live_sale_entries(sales, accounts)
         appreciation = (ca.get("projection") or {}).get("re_appreciation_rate", 0.01)
         name = None
         if sales:

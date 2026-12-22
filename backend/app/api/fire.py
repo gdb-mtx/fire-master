@@ -332,18 +332,22 @@ async def get_wealth_projection(
     spending_override: int | None = None,
     scenario_id: UUID | None = None,
     base: bool = False,
+    taxes: bool | None = None,
     _user: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Pool-aware projection of the active plan; `scenario_id` previews another
-    plan without activating it, `base=true` the base plan (unknown id → 404)."""
+    plan without activating it, `base=true` the base plan (unknown id → 404).
+    `taxes` previews the plan with or without the tax on withdrawals; unset, the
+    plan's own setting (projection.withdrawal_taxes) decides."""
     engine = FireProjectionsEngine(db)
-    return await engine.project_wealth_pools(
-        end_age, bridge_months=bridge_months,
-        scenario_id=scenario_id,
-        spending_override_cents=spending_override,
-        base_only=base and scenario_id is None,
-    )
+    plan = dict(scenario_id=scenario_id, base_only=base and scenario_id is None)
+    what_if = dict(spending_override_cents=spending_override, taxes=taxes)
+    result = await engine.project_wealth_pools(end_age, bridge_months=bridge_months, **plan, **what_if)
+    if result.points:
+        result.paid_until = await engine.paid_until(**plan, **what_if)
+        result.inputs = await engine.projection_inputs(**plan)
+    return result
 
 
 def spending_breakdown(ca: dict, base_monthly: float) -> SpendingBreakdown:
@@ -420,6 +424,7 @@ async def spending_sensitivity(
     step: int = 100_000,
     levels: int = 5,
     end_age: int = 82,
+    taxes: bool | None = None,
     _user: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -439,12 +444,13 @@ async def spending_sensitivity(
     for i in range(-half, levels - half):
         override = base_spending + i * step * 12  # step is monthly cents, convert to annual
         result = await engine.project_wealth_pools(
-            end_age=end_age, spending_override_cents=override,
+            end_age=end_age, spending_override_cents=override, taxes=taxes,
         )
         points.append(SpendingSensitivityPoint(
             monthly_spending=round(override / 12 / 100, 0),
             total_at_end=round(result.total_at_end, 0),
             cash_zero_month=result.cash_zero_month,
+            paid_until=await engine.paid_until(spending_override_cents=override, taxes=taxes) if result.points else None,
         ))
 
     return SpendingSensitivityResponse(

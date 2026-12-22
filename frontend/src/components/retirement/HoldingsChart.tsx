@@ -1,7 +1,8 @@
-// Chart 3: what do you own along the way? Accounts stacked month by month; the
+// Chart 1: how does the plan play out? Accounts stacked month by month; the
 // gray bands (property, private investments) are owned but not spendable. The
 // plan picked under "Compare with" draws as one thin line, so the difference is
-// visible, not just stated.
+// visible, not just stated. The numbers along the top are the plan's chapters
+// (story.ts), told in words under the chart.
 
 import { useMemo, useState } from "react";
 import {
@@ -10,6 +11,7 @@ import {
 import { midClip, money, monthName, numberWord, wholeAge } from "./format";
 import { DataTable, GridY, HoverLayer } from "./chartKit";
 import { clamp, cursorKeys, niceScale, pickSizers, useWidth } from "./chartMath";
+import type { Chapter } from "./story";
 import MilestoneStrip from "./MilestoneStrip";
 import { placeFlags, stripHeight } from "./flags";
 import Readout, { type ReadoutEntry, type ReadoutRow } from "./Readout";
@@ -19,9 +21,10 @@ const NAMES: Record<HoldingKey, string> = {
 };
 const GRAY = new Set<HoldingKey>(["home", "priv"]);
 
-export default function HoldingsChart({ plan, compare, cursor, setCursor }: {
+export default function HoldingsChart({ plan, compare, chapters, cursor, setCursor }: {
   plan: Plan;
   compare: Plan | null;
+  chapters: Chapter[]; // numbered along the top; the one under the cursor is shaded
   cursor: number;
   setCursor: (m: number) => void;
 }) {
@@ -36,7 +39,7 @@ export default function HoldingsChart({ plan, compare, cursor, setCursor }: {
     : plan.openAllIras ? "59½: other IRAs open" : "59½: one IRA opens";
   const g = useMemo(() => {
     const W = Math.max(300, width - 12);
-    const L = narrow ? 48 : 58, R = narrow ? 10 : 140, T = 22, plotH = narrow ? 240 : 300;
+    const L = narrow ? 48 : 58, R = narrow ? 10 : 140, T = 36, plotH = narrow ? 240 : 300;
     const x0 = L, x1 = W - R, n = rows.length;
     const x = (i: number) => x0 + (n > 1 ? (i / (n - 1)) * (x1 - x0) : 0);
     const totals = rows.map((r) => keys.reduce((s, k) => s + holdingValue(r, k), 0));
@@ -69,8 +72,14 @@ export default function HoldingsChart({ plan, compare, cursor, setCursor }: {
     const placed = placeFlags(merged.map((f) => ({ m: f.m, text: f.text.replace(/^59½$/, label59), warn: f.warn })),
       (m) => x(clamp(m, 0, n - 1)), W - 4);
     const msY = T + plotH + 60;
-    return { W, H: msY + stripHeight(placed), T, plotH, x0, x1, x, totals, cmpTotals, s, y, bands, every, placed, msY };
-  }, [width, narrow, rows, keys, compare, plan.milestones, label59]);
+    // Chapter numbers sit at their start, nudged right where two would overlap.
+    const marks: number[] = [];
+    for (const c of chapters) {
+      const after = marks.length ? marks[marks.length - 1] + 20 : 0;
+      marks.push(Math.min(x1 - 9, Math.max(x(c.from) + 9, after)));
+    }
+    return { marks, W, H: msY + stripHeight(placed), T, plotH, x0, x1, x, totals, cmpTotals, s, y, bands, every, placed, msY };
+  }, [width, narrow, rows, keys, compare, plan.milestones, label59, chapters]);
   // The panels most likely to be the tallest, for the readout's height (see Readout).
   const sizers = useMemo(
     () => pickSizers(rows.map((_, k) => entryForMonth(plan, compare, keys, g.totals, k))),
@@ -145,6 +154,21 @@ export default function HoldingsChart({ plan, compare, cursor, setCursor }: {
                   </g>
                 ) : null,
               )}
+              {chapters.map((c, k) => {
+                const on = i >= c.from && i <= c.to;
+                const xa = g.x(c.from), xb = g.x(Math.min(n - 1, c.to + 1));
+                return (
+                  <g key={c.from}>
+                    {on && <rect x={xa} y={g.T - 5} width={Math.max(0, xb - xa)} height={5} fill="#151e3d" rx={2} />}
+                    {k > 0 && <line x1={xa} x2={xa} y1={g.T - 5} y2={g.T + g.plotH} stroke="#f5f0e6" strokeWidth={1.5} strokeOpacity={0.7} />}
+                    <g className="chno" onClick={() => setCursor(c.from)}>
+                      <title>{c.title}</title>
+                      <circle cx={g.marks[k]} cy={g.T - 18} r={9} fill={on ? "#151e3d" : "#f5f0e6"} stroke="#151e3d" strokeOpacity={on ? 1 : 0.4} />
+                      <text x={g.marks[k]} y={g.T - 14} textAnchor="middle" fill={on ? "#f5f0e6" : "#1c1b19"}>{k + 1}</text>
+                    </g>
+                  </g>
+                );
+              })}
               <MilestoneStrip placed={g.placed} yTop={g.T + g.plotH} yBase={g.msY} onPick={setCursor} />
               <g pointerEvents="none">
                 <line x1={g.x(i)} x2={g.x(i)} y1={g.T} y2={g.T + g.plotH} stroke="#1c1b19" strokeWidth={1} strokeOpacity={0.55} />

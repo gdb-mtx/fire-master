@@ -37,43 +37,44 @@ class TaxTreatment(str, Enum):
     ALREADY_TAXED = "already_taxed"      # Checking, savings (principal)
 
 
-# 2026 estimated brackets — user can override via fire_config.custom_assumptions
+# Tax year 2026 (IRS IR-2025-103). Until Dec 2026 these were 2025's figures under a
+# 2026 label. User can override via fire_config.custom_assumptions.
 DEFAULT_BRACKETS: dict[str, list[dict]] = {
     "single": [
-        {"rate": 0.10, "up_to": 11_925},
-        {"rate": 0.12, "up_to": 48_475},
-        {"rate": 0.22, "up_to": 103_350},
-        {"rate": 0.24, "up_to": 197_300},
-        {"rate": 0.32, "up_to": 250_525},
-        {"rate": 0.35, "up_to": 626_350},
+        {"rate": 0.10, "up_to": 12_400},
+        {"rate": 0.12, "up_to": 50_400},
+        {"rate": 0.22, "up_to": 105_700},
+        {"rate": 0.24, "up_to": 201_775},
+        {"rate": 0.32, "up_to": 256_225},
+        {"rate": 0.35, "up_to": 640_600},
         {"rate": 0.37, "up_to": float("inf")},
     ],
     "married_filing_jointly": [
-        {"rate": 0.10, "up_to": 23_850},
-        {"rate": 0.12, "up_to": 96_950},
-        {"rate": 0.22, "up_to": 206_700},
-        {"rate": 0.24, "up_to": 394_600},
-        {"rate": 0.32, "up_to": 501_050},
-        {"rate": 0.35, "up_to": 751_600},
+        {"rate": 0.10, "up_to": 24_800},
+        {"rate": 0.12, "up_to": 100_800},
+        {"rate": 0.22, "up_to": 211_400},
+        {"rate": 0.24, "up_to": 403_550},
+        {"rate": 0.32, "up_to": 512_450},
+        {"rate": 0.35, "up_to": 768_700},
         {"rate": 0.37, "up_to": float("inf")},
     ],
 }
 
 DEFAULT_STANDARD_DEDUCTION = {
-    "single": 15_700,
-    "married_filing_jointly": 31_400,
+    "single": 16_100,
+    "married_filing_jointly": 32_200,
 }
 
-# Long-term capital gains brackets (2026 estimates)
+# Long-term capital gains brackets, tax year 2026 (Rev. Proc. 2025-32 §3.03)
 LTCG_BRACKETS: dict[str, list[dict]] = {
     "single": [
-        {"rate": 0.00, "up_to": 48_350},
-        {"rate": 0.15, "up_to": 533_400},
+        {"rate": 0.00, "up_to": 49_450},
+        {"rate": 0.15, "up_to": 545_500},
         {"rate": 0.20, "up_to": float("inf")},
     ],
     "married_filing_jointly": [
-        {"rate": 0.00, "up_to": 96_700},
-        {"rate": 0.15, "up_to": 600_050},
+        {"rate": 0.00, "up_to": 98_900},
+        {"rate": 0.15, "up_to": 613_700},
         {"rate": 0.20, "up_to": float("inf")},
     ],
 }
@@ -85,9 +86,9 @@ MEDICARE_RATE = 0.0145
 MEDICARE_SURTAX_RATE = 0.009  # additional on income > $200K single / $250K MFJ
 MEDICARE_SURTAX_THRESHOLD = {"single": 200_000, "married_filing_jointly": 250_000}
 
-# ACA Federal Poverty Level (2026 estimates, continental US)
-FPL_BASE = 15_060  # 1-person household
-FPL_PER_PERSON = 5_380
+# Federal poverty guidelines for 2026, 48 contiguous states (HHS). 2024's until Dec 2026.
+FPL_BASE = 15_960  # 1-person household
+FPL_PER_PERSON = 5_680
 
 # NIIT (Net Investment Income Tax)
 NIIT_RATE = 0.038
@@ -299,6 +300,8 @@ class TaxEngine:
         }
         if config.custom_assumptions and "tax" in config.custom_assumptions:
             defaults.update(config.custom_assumptions["tax"])
+        # Settings sends null for a cleared rate: no state tax, not a crash.
+        defaults["state_tax_rate"] = defaults["state_tax_rate"] or 0
         return defaults
 
     def _get_brackets(self, tax_config: dict) -> list[dict]:
@@ -367,6 +370,17 @@ class TaxEngine:
     def compute_state_tax(self, taxable_income: float, state_rate: float) -> float:
         """Compute state income tax (flat rate, e.g., Utah 4.65%)."""
         return round(max(0, taxable_income) * state_rate / 100, 2)
+
+    def _state_tax(self, tax_config: dict, *, income: float, taxable: float, federal: float) -> float:
+        """State tax the way the Retirement projection charges it: a state with its own
+        schedule (withdrawal_tax.STATES) uses it on `income`, the money it counts before
+        its deduction; any other pays the flat rate on federal `taxable` income."""
+        from app.engines.withdrawal_tax import scheduled_state_tax
+
+        by_schedule = scheduled_state_tax(income, federal, tax_config["filing_status"], tax_config.get("state"))
+        if by_schedule is not None:
+            return round(by_schedule, 2)
+        return self.compute_state_tax(taxable, tax_config["state_tax_rate"])
 
     def compute_effective_rate(
         self, gross_income: float, federal_tax: float, state_tax: float,
@@ -635,8 +649,8 @@ class TaxEngine:
           (bracket-fill), controlled by roth_conversions_enabled.
 
         REAL-TERMS frame (today's dollars), consistent with the projection
-        engine and Monte Carlo: spending stays flat (constant purchasing
-        power), balances compound at the REAL return, and the tax brackets /
+        engine and Monte Carlo: spending keeps its purchasing power (the
+        plan's own bills, plan_year_bills), balances compound at the REAL return, and the tax brackets /
         standard deduction stay frozen at today's levels — which is the
         correct real-terms model because the IRS indexes them to inflation
         annually (a nominal simulation against frozen brackets manufactures
@@ -654,7 +668,7 @@ class TaxEngine:
         Config comes from get_effective_config (active scenario merged, or
         an explicit scenario_id) — same as the projection engines.
         """
-        from app.engines.fire_projections import FireProjectionsEngine
+        from app.engines.fire_projections import FireProjectionsEngine, plan_year_bills
 
         fire_engine = FireProjectionsEngine(self.db)
         config = await fire_engine.get_effective_config(scenario_id)
@@ -671,6 +685,8 @@ class TaxEngine:
 
         annual_spending_cents = config.target_annual_spending or 12_000_000  # default $120K
         annual_need = annual_spending_cents / 100
+        ca = config.custom_assumptions or {}
+        plan_has_homes = any(isinstance(s, dict) for s in ca.get("property_sales") or [])
         # REAL yield on cash — default 0 (cash holds purchasing power at
         # best; set positive for HYSA-parked cash, negative for checking).
         cash_yield = tax_config.get("cash_yield_rate", 0.0)
@@ -697,8 +713,16 @@ class TaxEngine:
             age = self._compute_age(config, current_date)
             is_retired = retirement_date and current_date >= retirement_date
 
-            # Spending: flat in real terms (constant purchasing power)
+            # Spending: flat in real terms (constant purchasing power). Once retired, the
+            # plan's own bills: a home carried on top of the budget, rent after one sells,
+            # health insurance until Medicare, the step-down with age. Until Dec 2026
+            # this ran on the bare budget, so its tax described a cheaper life.
             spending_need = annual_need
+            lost_rent = 0.0
+            if is_retired or plan_has_homes:
+                spending_need, income_change = plan_year_bills(
+                    config, current_year, today, annual_need / 12, age if is_retired else None)
+                lost_rent = max(0.0, -income_change)
 
             # Income from sources (SS, pension, rental, etc.). Each type
             # bucket tracks ALL income (it offsets spending need either way)
@@ -755,6 +779,10 @@ class TaxEngine:
                 pension_income = (config.pension_monthly * 12 / 100) * _year_fraction(
                     current_year, start=pension_start)
                 taxable_pension = pension_income
+
+            # A sold rental's income source has no end date of its own.
+            other_income = max(0.0, other_income - lost_rent)
+            taxable_other = max(0.0, taxable_other - lost_rent)
 
             total_non_withdrawal_income = earned_income + ss_income + pension_income + other_income
             withdrawal_needed = max(0, spending_need - total_non_withdrawal_income)
@@ -848,7 +876,9 @@ class TaxEngine:
             federal_breakdown = self.compute_federal_tax(taxable_income, filing_status, brackets)
             cg_tax = self.compute_capital_gains_tax(capital_gains, taxable_income, filing_status)
             federal_tax = federal_breakdown.total_federal_tax + cg_tax
-            state_tax = self.compute_state_tax(ordinary_income + capital_gains - std_deduction, state_rate)
+            state_tax = self._state_tax(
+                tax_config, income=ordinary_income - taxable_ss * 0.85 + capital_gains,
+                taxable=ordinary_income + capital_gains - std_deduction, federal=federal_tax)
             fica_tax = self.compute_fica(taxable_earned, filing_status)
             total_tax_year = federal_tax + state_tax + fica_tax
 
@@ -926,6 +956,7 @@ class TaxEngine:
         to avoid higher rates later (especially when RMDs hit at 73).
         """
         from app.engines.fire_projections import FireProjectionsEngine
+        from app.engines.withdrawal_tax import state_name
 
         fire_engine = FireProjectionsEngine(self.db)
         config = await fire_engine.get_effective_config(scenario_id)
@@ -1010,7 +1041,14 @@ class TaxEngine:
             tax_with = self.compute_federal_tax(total_taxable, filing_status, brackets)
             tax_without = self.compute_federal_tax(taxable_baseline, filing_status, brackets)
             conversion_tax = tax_with.total_federal_tax - tax_without.total_federal_tax
-            conversion_tax += self.compute_state_tax(conversion, state_rate)
+            if state_name(tax_config.get("state")):
+                conversion_tax += (
+                    self._state_tax(tax_config, income=baseline_income + conversion, taxable=0,
+                                    federal=tax_with.total_federal_tax)
+                    - self._state_tax(tax_config, income=baseline_income, taxable=0,
+                                      federal=tax_without.total_federal_tax))
+            else:
+                conversion_tax += self.compute_state_tax(conversion, state_rate)
 
             cumulative_converted += conversion
             total_tax += conversion_tax
@@ -1095,7 +1133,8 @@ class TaxEngine:
 
         taxable_income = max(0, total_income - std_deduction)
         federal = self.compute_federal_tax(taxable_income, filing_status, brackets)
-        state_tax = self.compute_state_tax(taxable_income, state_rate)
+        state_tax = self._state_tax(tax_config, income=total_income, taxable=taxable_income,
+                                    federal=federal.total_federal_tax)
         fica = self.compute_fica(earned_income, filing_status)
         room = self.get_bracket_room(taxable_income, filing_status, brackets)
         effective = self.compute_effective_rate(total_income, federal.total_federal_tax, state_tax, fica)
@@ -1192,7 +1231,9 @@ class TaxEngine:
         scenario_taxable = max(0, scenario_income - scenario_deductions)
 
         scenario_federal = self.compute_federal_tax(scenario_taxable, filing_status, brackets)
-        scenario_state = self.compute_state_tax(scenario_taxable, state_rate)
+        scenario_state = self._state_tax(
+            tax_config, income=scenario_income - extra_deduction, taxable=scenario_taxable,
+            federal=scenario_federal.total_federal_tax)
         scenario_total = scenario_federal.total_federal_tax + scenario_state
 
         base_total = base["total_tax"]

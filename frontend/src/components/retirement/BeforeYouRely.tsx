@@ -1,6 +1,9 @@
 // The two caveats that matter most, stated where the numbers start.
 
-export default function BeforeYouRely() {
+import type { Plan } from "./model";
+import TaxCaveat from "./TaxCaveat";
+
+export default function BeforeYouRely({ plan, onTaxes }: { plan: Plan; onTaxes: (on: boolean) => void }) {
   return (
     <section className="rt-caveats" aria-labelledby="rt-caveats-h">
       <h2 id="rt-caveats-h">Before you rely on this</h2>
@@ -9,10 +12,7 @@ export default function BeforeYouRely() {
         yet. Starting to earn? Add it as an income source of type Other, with start and end dates, and it
         will count.
       </p>
-      <p>
-        <b>Taxes on withdrawals aren't counted yet.</b> IRA, 72(t) and RRIF money is spent in full, so
-        real results will be lower.
-      </p>
+      <TaxCaveat plan={plan} onTaxes={onTaxes} />
     </section>
   );
 }

@@ -31,13 +31,15 @@ from app.engines.tax_engine import (
     AccountsByTaxTreatment,
     TaxEngine,
 )
+from app.engines.withdrawal_tax import YearIncome, year_tax
 from app.models.enums import IncomeType
 
 from .conftest import FROZEN_TODAY, _make_fire_config
 
-STD_DED = DEFAULT_STANDARD_DEDUCTION["single"]  # 15,700
-CEILING_22 = 103_350  # single-filer 22% bracket ceiling (2026 estimates)
+STD_DED = DEFAULT_STANDARD_DEDUCTION["single"]  # 16,100
+CEILING_22 = 105_700  # single-filer 22% bracket ceiling (tax year 2026)
 STATE_RATE = 4.4  # persona tax config (CO)
+HEALTH = 7_200  # persona health insurance, $600 a month: on top of spending once retired, until Medicare
 
 
 # ---------------------------------------------------------------------------
@@ -127,9 +129,9 @@ class TestComputeMagi:
 
 class TestACAEligibility:
     def test_household_size_scales_fpl(self, tax_engine):
-        # FPL = 15,060 + 5,380 × (n − 1)
-        assert tax_engine.compute_aca_eligibility(30_000, household_size=1).fpl == 15_060
-        assert tax_engine.compute_aca_eligibility(30_000, household_size=4).fpl == 31_200
+        # FPL = 15,960 + 5,680 × (n − 1), HHS 2026
+        assert tax_engine.compute_aca_eligibility(30_000, household_size=1).fpl == 15_960
+        assert tax_engine.compute_aca_eligibility(30_000, household_size=4).fpl == 33_000
 
     def test_below_150_fpl_max_subsidy(self, tax_engine):
         r = tax_engine.compute_aca_eligibility(20_000, household_size=1, age=55)
@@ -138,7 +140,7 @@ class TestACAEligibility:
 
     def test_subsidy_tiers_slide(self, tax_engine):
         # Same premium (fixed age), rising MAGI → monotonically non-increasing subsidy
-        fpl = 15_060
+        fpl = 15_960
         subsidies = [
             tax_engine.compute_aca_eligibility(fpl * pct / 100, household_size=1, age=55)
             .estimated_monthly_subsidy
@@ -148,16 +150,16 @@ class TestACAEligibility:
         assert subsidies[-1] == 0  # above 400% FPL
 
     def test_at_400_fpl_still_eligible(self, tax_engine):
-        r = tax_engine.compute_aca_eligibility(15_060 * 4, household_size=1)
+        r = tax_engine.compute_aca_eligibility(15_960 * 4, household_size=1)
         assert r.subsidy_eligible is True
 
     def test_above_400_fpl_not_eligible(self, tax_engine):
-        r = tax_engine.compute_aca_eligibility(15_060 * 4 + 1, household_size=1)
+        r = tax_engine.compute_aca_eligibility(15_960 * 4 + 1, household_size=1)
         assert r.subsidy_eligible is False
         assert r.estimated_monthly_subsidy == 0
 
     def test_cliff_warning_approaching_side_only(self, tax_engine):
-        cliff = 15_060 * 4
+        cliff = 15_960 * 4
         # Just under the cliff → warn
         assert tax_engine.compute_aca_eligibility(cliff - 3_000).cliff_warning is True
         # Over the cliff → no warning (already fallen off)
@@ -211,7 +213,7 @@ class TestRothConversionPlan:
         with _patch_config(base_fire_config):
             plan = await engine.plan_roth_conversions()
         assert plan.total_converted == pytest.approx(150_000)
-        assert len(plan.years) == 2  # 119,050 then the 30,950 remainder
+        assert len(plan.years) == 2  # 121,800 then the 28,200 remainder
 
     async def test_zero_room_years_skipped(self, base_fire_config, frozen_today_tax):
         # Baseline (rental) income above ceiling + deduction → no room, ever.
@@ -265,9 +267,10 @@ class TestWithdrawalSequence:
         # is a drawdown too (pre-fix, year 0 silently took nothing).
         y0 = plan.years[0]
         assert y0.from_taxable == pytest.approx(153_000, rel=1e-6)
-        # Year 1: spending is FLAT in real terms; taxable still covers it.
+        # Year 1: spending is FLAT in real terms, health insurance comes on top;
+        # taxable still covers it.
         y1 = plan.years[1]
-        assert y1.from_taxable == pytest.approx(153_000, rel=1e-6)
+        assert y1.from_taxable == pytest.approx(153_000 + HEALTH, rel=1e-6)
         assert y1.from_deferred == 0
         assert y1.from_roth == 0
         assert y1.capital_gains_income == pytest.approx(y1.from_taxable * 0.4)
@@ -283,7 +286,7 @@ class TestWithdrawalSequence:
         assert y0.from_deferred == pytest.approx(153_000 - 150_000, rel=1e-6)
         # Year 1: taxable is empty — everything from deferred (flat real need).
         assert y1.from_taxable == 0
-        assert y1.from_deferred == pytest.approx(153_000, rel=1e-6)
+        assert y1.from_deferred == pytest.approx(153_000 + HEALTH, rel=1e-6)
 
     async def test_rmd_forced_at_73_excess_lands_in_taxable(self, frozen_today_tax):
         """Age 73+: the full RMD comes out of deferred even when spending needs
@@ -300,17 +303,47 @@ class TestWithdrawalSequence:
             plan = await engine.optimize_withdrawal_sequence(
                 years=3, roth_conversions_enabled=False)
         y0, y1, y2 = plan.years[0], plan.years[1], plan.years[2]
+        need = 30_000 * 0.85  # the plan's step-down from 70; past Medicare, no insurance
         # 2026 (age 72.6): below RMD age → draws only what spending needs.
-        assert y0.from_deferred == pytest.approx(30_000)
+        assert y0.from_deferred == pytest.approx(need)
         # 2027 (73.6): RMD divisor 26.5 forces the minimum on the post-draw
         # balance (model simplification vs the IRS prior-Dec-31 basis).
         # Balances grow at the REAL return (1.07/1.03); spending flat real.
         real_growth = 1.07 / 1.03
-        deferred_after_draw = (2_000_000 - 30_000) * real_growth - 30_000
+        deferred_after_draw = (2_000_000 - need) * real_growth - need
         assert y1.from_deferred == pytest.approx(deferred_after_draw / 26.5, rel=1e-6)
-        assert y1.from_deferred > 30_000
+        assert y1.from_deferred > need
         # 2028: spending is drawn from taxable — the redeposited RMD excess.
-        assert y2.from_taxable == pytest.approx(30_000, rel=1e-6)
+        assert y2.from_taxable == pytest.approx(need, rel=1e-6)
+
+    async def test_pays_for_the_plan_not_just_the_budget(self, frozen_today_tax):
+        """A home on top of the budget costs until it sells, then rent; one inside it
+        comes off when sold, and its rental income goes with it."""
+        config = _make_fire_config(target_annual_spending=6_000_000)
+        config.custom_assumptions = {"tax": {"state_tax_rate": 0}, "property_sales": [
+            {"key": "cabin", "monthly_cost": 1_000, "in_base_burn": False, "sale_date": "2028-01"},
+            {"key": "duplex", "monthly_cost": 500, "in_base_burn": True, "monthly_income": 700,
+             "post_sale_rent": 1_500, "sale_date": "2028-07"},
+        ]}
+        engine = _make_planning_engine(taxable=900_000, income_sources=[
+            _income_source("Duplex", IncomeType.RENTAL, 8_400)])
+        with _patch_config(config):
+            plan = await engine.optimize_withdrawal_sequence(years=4, roth_conversions_enabled=False)
+        by_year = {y.year: y.from_taxable for y in plan.years}
+        assert by_year[2027] == pytest.approx(60_000 + 12_000 + HEALTH - 8_400)
+        assert by_year[2028] == pytest.approx(60_000 + 6 * 1_000 + HEALTH - 6 * 700)
+        assert by_year[2029] == pytest.approx(60_000 + 12 * 1_000 + HEALTH)
+
+    async def test_a_state_with_its_own_schedule_uses_it(self, frozen_today_tax):
+        """Oregon by its table, the same one the Retirement projection uses, not a flat rate."""
+        config = _make_fire_config(healthcare_monthly_cost=None, social_security_monthly=0)
+        config.custom_assumptions = {"tax": {"state": "OR", "state_tax_rate": 50}}
+        engine = _make_planning_engine(deferred=2_000_000)
+        with _patch_config(config):
+            plan = await engine.optimize_withdrawal_sequence(years=2, roth_conversions_enabled=False)
+        y = plan.years[1]
+        same = year_tax(YearIncome(pretax=y.from_deferred), status="single", state="OR")
+        assert (y.federal_tax, y.state_tax) == (pytest.approx(same.federal, abs=1), pytest.approx(same.state, abs=1))
 
     async def test_roth_conversion_fills_bracket_in_window(self, base_fire_config, frozen_today_tax):
         engine = _make_planning_engine(taxable=800_000, deferred=400_000)
@@ -360,7 +393,7 @@ class TestWithdrawalSequence:
         yield compounds. Cash-only plan, $170K vs $60K flat spending —
         year 2's partial draw pins the behavior exactly."""
         # Default: real yield 0 → cash balance just depletes
-        config = _make_fire_config(target_annual_spending=6_000_000)  # $60K
+        config = _make_fire_config(target_annual_spending=6_000_000, healthcare_monthly_cost=None)  # $60K
         engine = _make_planning_engine(cash=170_000)
         with _patch_config(config):
             plan = await engine.optimize_withdrawal_sequence(
@@ -374,7 +407,7 @@ class TestWithdrawalSequence:
         assert y0.after_tax_income == pytest.approx(y0.from_cash - y0.total_tax)
 
         # Configured +2% REAL yield (HYSA above inflation) → compounds
-        config2 = _make_fire_config(target_annual_spending=6_000_000)
+        config2 = _make_fire_config(target_annual_spending=6_000_000, healthcare_monthly_cost=None)
         config2.custom_assumptions["tax"] = {
             **config2.custom_assumptions["tax"], "cash_yield_rate": 0.02,
         }

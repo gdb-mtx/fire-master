@@ -12,6 +12,9 @@ export interface CashflowEvent {
   status: string;
   category: string | null;
   linked_account_id: string | null;
+  /** The amount follows the linked account's balance; `amount` is already that balance. */
+  amount_from_account?: boolean;
+  live_amount_cents?: number | null;
   notes: string | null;
   created_at: string | null;
 }

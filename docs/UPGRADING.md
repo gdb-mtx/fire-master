@@ -47,6 +47,11 @@ The Tracker is also easier to review, and the Dashboard stops listing accounts y
   payments, or switch to By date. It loads the whole month (it used to stop at 100 rows).
   Moving an expense to a property files it under Other; it used to file it as Rental Income.
 - **Dashboard:** the account list shows only accounts that count in net worth.
+- **Retirement:** "Paid until" at the top is the age your bills are paid if savings grow only 3.5% a
+  year after inflation. The plan is now told in chapters under its chart, and one line says which
+  figures come from your accounts and which you typed.
+- **Tax Planning:** brackets, deductions and poverty lines are the official 2026 ones (they were
+  2025's). The withdrawal sequence pays your plan's bills, not just the budget.
 
 No migration. **Expect a lower Monte Carlo success rate** if you carry a home on top of your
 budget or pay for health insurance: the old one described a cheaper life.
@@ -60,6 +65,12 @@ In the base plan's `custom_assumptions`. Scenarios inherit the first two; a scen
   `fire_role`s, not a typed balance. `rrsp.withholding_rate` takes the tax off on the way in.
 - **`rrsp.return_rate`:** real yearly growth inside the RRSP/RRIF. Unset, it never grows.
 - **`property_sales[].recapture_tax`:** dollars of tax on depreciation, taken off the proceeds.
+- **Income tax on withdrawals** (Settings, Tax Planning card; `projection.withdrawal_taxes`): the
+  Retirement projection pays federal and state tax each April. See it first with "See it with tax" on
+  the Retirement page. **Expect less money at the end**: until now withdrawals were spent in full.
+- **`property_sales[].balance_from_roles`:** the home's value and loan come from your accounts.
+- **`amount_from_account`** on a cashflow event linked to an account: its amount follows the balance.
+- **`projection.cautious_growth`:** the rate behind "Paid until" (0.035 unless set).
 
 ### For agents: API changes
 
@@ -70,6 +81,11 @@ In the base plan's `custom_assumptions`. Scenarios inherit the first two; a scen
 - `GET /api/dashboard/summary`: `accounts` and `account_count` cover only what net worth counts.
 - `GET /api/tax/monte-carlo` `assumptions.spending`; `wealth-projection` `assumptions` gains
   `retirement_balances` and `rrsp_growth`.
+- `GET /api/fire/wealth-projection`: `?taxes=true|false` previews either way. New: `paid_until`,
+  `inputs`, `taxes_on`, `tax_years`, and `tax_paid` on each point. `/spending-sensitivity` takes
+  `taxes` too and gives `paid_until` per level.
+- `GET /api/cashflow/events`: `amount` is the live balance when the event follows an account;
+  `amount_cents` stays the typed one.
 
 ---
 

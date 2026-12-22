@@ -35,9 +35,19 @@ from app.models.net_worth_snapshot import NetWorthSnapshot
 from app.engines.event_calendar import RECURRENCE_STEP_MONTHS as _RECURRENCE_STEP_MONTHS
 from app.engines.event_calendar import event_occurrence_dates
 from app.engines.earned_income import stops_at_retirement
+from app.engines.live_inputs import (
+    attach_live_event_amounts,
+    balance_changed_on,
+    event_amount_cents,
+    follows_account,
+    latest,
+    live_sale_entries,
+    roles_of,
+)
 from app.engines.plan_months import is_closed, is_held, resolve_month_offset, sale_offset
 from app.engines.net_worth import NetWorthEngine
 from app.engines.tax_engine import _get_rmd_divisor
+from app.engines.withdrawal_tax import JOINT, YearIncome, state_name, year_tax
 from app.engines.spending import SpendingEngine
 from app.schemas.fire import (
     BridgeStatus,
@@ -48,9 +58,12 @@ from app.schemas.fire import (
     Milestone,
     MilestonesResponse,
     NetWorthBreakdown,
+    PaidUntil,
     ProjectionAssumption,
+    ProjectionInput,
     ProjectionMilestone,
     ProjectionPoint,
+    ProjectionTaxYear,
     ReadinessBreakdown,
     ReadinessResponse,
     RetirementTimelineResponse,
@@ -93,6 +106,11 @@ SPENDING_FLOOR = 0.75  # Age 80+: 75% of base
 # speculative (crypto etc.) is deliberately NOT liquid (decided Jul 27, 2026):
 # volatile assets aren't bridge fuel. It counts in net worth ("other" bucket via
 # the breakdown's fallthrough) but is inert in projections — same as illiquid.
+# "Paid until" (paid_until): how far it looks, and the growth it assumes unless
+# projection.cautious_growth says otherwise.
+PAID_UNTIL_HORIZON = 95
+DEFAULT_CAUTIOUS_GROWTH = 0.035
+
 LIQUID_ROLES = {"cash_reserve", "operating_account"}
 SPECULATIVE_ROLES = {"speculative"}
 RETIREMENT_ROLES = {"retirement_core", "retirement_bridge", "retirement_supplemental", "tax_free_reserve"}
@@ -217,6 +235,33 @@ def plan_property_lines(
     return spend, income
 
 
+def plan_year_bills(
+    config: FireConfig, year: int, today: date, monthly_budget: float, age: float | None,
+) -> tuple[float, float]:
+    """One calendar year of the plan's bills, in dollars: the budget with each home as
+    the plan treats it (plan_property_lines), stepped down with age, plus health
+    insurance until Medicare. `age` is the age on Jan 1; None leaves out the last two
+    (still working: insurance is taken to be inside spending). Months already past in
+    the current year count as this month does.
+    Returns (spending, change in rental income from homes sold)."""
+    ca = config.custom_assumptions or {}
+    sales = [s for s in ca.get("property_sales") or [] if isinstance(s, dict)]
+    occupancy = ca.get("rental_occupancy_rate", 1.0)
+    health = _cents_to_dollars(config.healthcare_monthly_cost or 0)
+    spend = income = 0.0
+    for k in range(12):
+        m = max(0, (year - today.year) * 12 + (k + 1) - today.month)
+        home_spend, home_income = plan_property_lines(sales, m, today, occupancy)
+        month = monthly_budget + home_spend
+        if age is not None:
+            month *= _spending_multiplier(age + k / 12)
+            if age + k / 12 < (config.medicare_start_age or 65):
+                month += health
+        spend += month
+        income += home_income
+    return spend, income
+
+
 def sale_event_suppressed(cf, property_sales: list[dict]) -> bool:
     """True when a property_sales entry owns this cashflow event: an INCOME event
     whose name contains the entry's suppress_cashflow_match (the hand-made
@@ -275,7 +320,7 @@ def build_cashflow_schedule(
         if skip is not None and skip(cf):
             continue
         sign = 1.0 if cf.event_type == "income" else -1.0
-        amount = cf.amount_cents / 100.0 * sign * (cf.probability if cf.probability is not None else 1.0)
+        amount = event_amount_cents(cf) / 100.0 * sign * (cf.probability if cf.probability is not None else 1.0)
         first = True
         for occ in event_occurrence_dates(cf, today, horizon_end):
             mo = (occ.year - today.year) * 12 + (occ.month - today.month)
@@ -453,9 +498,22 @@ def build_projection_assumptions(config: FireConfig, facts: dict) -> list[Projec
             "its 72(t) payments" + (f" and required withdrawals from {facts['rmd_age']:g}."
                                    if facts["enforce_rmd"] else "."),
             "one IRA only", kind="rule")
-    add("withdrawal_taxes", "Taxes on withdrawals",
-        "IRA, 72(t) and RRIF withdrawals are spent in full. Real results will be lower.",
-        "not counted", kind="limit")
+    if facts["taxes_on"]:
+        named = state_name(facts["tax_state"])
+        flat = facts["tax_flat_state"]
+        where = f"federal and {named}" if named else f"federal and {flat:g}% state" if flat else "federal only"
+        filing = "for a couple filing together" if facts["tax_status"] == JOINT else "for one person filing alone"
+        detail = (f"Each year's IRA withdrawals, Social Security, brokerage profit and interest are taxed at "
+                  f"2026 rates, {filing}. The bill is paid the next April, out of the same money.")
+        if facts["has_rrsp"] and facts["withheld"]:
+            detail += (f" The RRIF is taxed on the full amount, with credit for the "
+                       f"{_fmt_pct(facts['withheld'])} already withheld.")
+        detail += " Not taxed here: rent and planned events. A home sale's own tax comes off its proceeds."
+        add("withdrawal_taxes", "Taxes on withdrawals", detail, where)
+    else:
+        add("withdrawal_taxes", "Taxes on withdrawals",
+            "IRA, 72(t) and RRIF withdrawals are spent in full. Real results will be lower.",
+            "not counted", kind="limit")
     add("work_income", "Paychecks and new savings",
         "Not in this projection yet. Add work income as an income source of type Other, "
         "with start and end dates, and it will count.",
@@ -814,7 +872,9 @@ class FireProjectionsEngine:
                 CashflowEvent.status.in_(["planned", "confirmed"]),
             )
         )
-        return list(result.scalars().all())
+        events = list(result.scalars().all())
+        await attach_live_event_amounts(self.db, events)
+        return events
 
     def _single_pool_event_skip(self, config: FireConfig) -> Callable[[CashflowEvent], bool]:
         """Skip predicate for engines that model ONE undifferentiated net worth
@@ -865,7 +925,7 @@ class FireProjectionsEngine:
             step = _RECURRENCE_STEP_MONTHS.get(cf.recurrence or "monthly", 1)
             sign = 1.0 if cf.event_type == "income" else -1.0
             prob = cf.probability if cf.probability is not None else 1.0
-            out.append((cf, cf.amount_cents / 100.0 * sign * prob / step))
+            out.append((cf, event_amount_cents(cf) / 100.0 * sign * prob / step))
         return out
 
     def _compute_age(self, config: FireConfig, target_date: date) -> float:
@@ -1384,6 +1444,8 @@ class FireProjectionsEngine:
         scenario_id: uuid_mod.UUID | None = None,
         spending_override_cents: int | None = None,
         base_only: bool = False,
+        taxes: bool | None = None,
+        growth: float | None = None,
     ) -> WealthPoolProjection:
         """Pool-aware wealth projection: cash, IRA-A (SEPP), IRA-B (growth).
 
@@ -1393,6 +1455,8 @@ class FireProjectionsEngine:
         If scenario_id is provided, uses that scenario's overrides directly.
         If spending_override_cents is provided, replaces target_annual_spending.
         base_only projects the base plan even while a scenario is active.
+        taxes overrides projection.withdrawal_taxes (to show a plan with and without).
+        growth replaces every investment's growth with one real rate (paid_until).
         """
         config = (await self.get_effective_config(scenario_id=scenario_id, base_only=True)
                   if base_only else await self.get_effective_config(scenario_id=scenario_id))
@@ -1434,6 +1498,8 @@ class FireProjectionsEngine:
         sepp_monthly = sepp_cfg.get("sepp_monthly", 0)
         sepp_start_month = resolve_month_offset(sepp_cfg, "start_date", "sepp_start_month", today)
         ira_growth_rate = sepp_cfg.get("ira_growth_rate", 0.06)  # 6% real — investment return assumption (distinct from SEPP's 5% IRS amortization rate)
+        if growth is not None:
+            ira_growth_rate = growth
 
         # LEGACY ("miami_sale") — superseded by custom_assumptions["property_sales"];
         # retained for author back-compat; do not use in new configs.
@@ -1463,7 +1529,8 @@ class FireProjectionsEngine:
             rrsp_total_available = live_rrsp * (1 - float(rrsp_cfg.get("withholding_rate") or 0))
         # Opt-in: real annual growth on what is still inside. Unset = none: until
         # Dec 2026 the balance could only fall, even in the years before the first draw.
-        rrsp_rate_m = float(rrsp_cfg.get("return_rate") or 0) / 12
+        rrsp_rate = float(rrsp_cfg.get("return_rate") or 0)
+        rrsp_rate_m = (growth if growth is not None and rrsp_rate else rrsp_rate) / 12
 
         # LEGACY ("sauvie_sale") — superseded by property_sales; retained for author
         # back-compat; do not use in new configs. Income-property sale whose proceeds
@@ -1497,6 +1564,8 @@ class FireProjectionsEngine:
         proj_cfg = (config.custom_assumptions or {}).get("projection", {})
         # Investment & savings rates (real, after inflation)
         surplus_investment_rate = proj_cfg.get("surplus_investment_rate", 0.04)  # 4% real after-tax (balanced portfolio)
+        if growth is not None:
+            surplus_investment_rate = min(surplus_investment_rate, growth)
         cash_reserve_months = proj_cfg.get("cash_reserve_months", 12)  # emergency fund = N months expenses
         cash_savings_rate_early = proj_cfg.get("cash_savings_rate_early", 0.01)  # 1% real (savings ~4% nominal - 3% inflation)
         cash_savings_rate_late = proj_cfg.get("cash_savings_rate_late", 0.0)  # 0% real (long-term savings ≈ inflation)
@@ -1597,7 +1666,11 @@ class FireProjectionsEngine:
         taxable_cfg = (config.custom_assumptions or {}).get("taxable_pool", {})
         taxable = float(taxable_cfg.get("starting_balance", 0) or 0)
         taxable_rate_m = (taxable_cfg.get("return_rate", 0.065) or 0.0) / 12  # real annual → monthly
-        property_sales = (config.custom_assumptions or {}).get("property_sales", []) or []
+        if growth is not None:
+            taxable_rate_m = growth / 12
+        # balance_from_roles on an entry: its value and loan come from the accounts.
+        property_sales = live_sale_entries(
+            (config.custom_assumptions or {}).get("property_sales", []) or [], nw_accounts)
         # use_generic_sales gates ONLY the property-sale mechanics (legacy-vs-generic
         # sale paths, burn deltas, event suppression, markers). It does NOT gate the
         # drawdown waterfall: a pool is drawable whenever it holds money, however it
@@ -1622,6 +1695,47 @@ class FireProjectionsEngine:
         roth_start = roth
         _roth_rate = roth_cfg.get("return_rate")
         roth_rate_m = (ira_growth_rate if _roth_rate is None else float(_roth_rate)) / 12  # real annual → monthly
+        if growth is not None:
+            roth_rate_m = growth / 12
+
+        # --- Income tax on withdrawals (opt-in, Dec 2026) ---
+        # projection.withdrawal_taxes: each calendar year's withdrawals, taxed Social
+        # Security, brokerage profits and interest are added up, and the tax on them
+        # (engines/withdrawal_tax.py) is paid the following April as a bill, out of
+        # the same waterfall as any other — so paying it can cause a withdrawal that
+        # is itself taxed the year after. Unset = no tax, byte for byte
+        # (tests/test_wealth_pools_golden.py).
+        #   - RRSP/RRIF draws are net of what the other country withholds
+        #     (rrsp.withholding_rate): the gross is income here, the withheld part a credit.
+        #   - The brokerage's cost basis is tracked, so only profit is taxed. Basis and
+        #     cash don't grow with inflation while the tax counts nominal profit and
+        #     interest: in today's dollars the basis shrinks and interest is topped up.
+        #   - A home sale's own tax is taken from its proceeds (property_sale_net_proceeds)
+        #     and does not stack on the year's other income. Rent is left out: depreciation
+        #     and costs usually absorb it. Cashflow events are taken as after-tax money.
+        taxes_on = bool(proj_cfg.get("withdrawal_taxes", False)) if taxes is None else taxes
+        tax_cfg = (config.custom_assumptions or {}).get("tax") or {}
+        tax_status = tax_cfg.get("filing_status", "single")
+        tax_state = tax_cfg.get("state")
+        inflation = float(config.expected_inflation_rate or 0) / 100
+        withheld = min(0.99, float(rrsp_cfg.get("withholding_rate") or 0))
+        brokerage_basis = taxable * float(tax_cfg.get("cost_basis_pct", 0.6))
+        income_by_year: dict[int, YearIncome] = {}
+        tax_years: list[ProjectionTaxYear] = []
+
+        def _tax_for(year: int) -> ProjectionTaxYear:
+            inc = income_by_year[year]
+            t = year_tax(
+                inc, status=tax_status, state=tax_state,
+                flat_state_rate=float(tax_cfg.get("state_tax_rate") or 0),
+                over_65=year - dob.year >= 65, years_ahead=year - today.year, inflation=inflation,
+            )
+            return ProjectionTaxYear(
+                year=year, federal=round(t.federal), state=round(t.state), total=round(t.total),
+                pretax_withdrawals=round(inc.pretax), rrif=round(inc.foreign_pension),
+                social_security=round(inc.social_security), gains=round(inc.gains),
+                interest=round(inc.interest),
+            )
         sales_by_month: dict[int, list[dict]] = {}
         generic_sold: dict[str, bool] = {}
         for _s in property_sales:
@@ -1752,6 +1866,17 @@ class FireProjectionsEngine:
                 total += monthly
             return total
 
+        def _taxed_source_income(m: int) -> float:
+            """The part of _source_income_at_month that is taxed: anything but rent."""
+            target = today + relativedelta(months=m)
+            return sum(
+                src.annual_amount / 12.0 / 100.0 for src in sources
+                if src.is_taxable
+                and src.income_type.value not in ("salary", "bonus", "side_hustle", "rental")
+                and not (src.start_date and target < src.start_date)
+                and not (src.end_date and target > src.end_date)
+            )
+
         points: list[WealthPoolPoint] = []
         chart_events: list[dict] = []
         cash_zero_month = None
@@ -1772,6 +1897,15 @@ class FireProjectionsEngine:
             # outside the event table (legacy sale proceeds, a recast paydown).
             ss_inc = ev_in = ev_out = lump_in = lump_out = sepp_part = 0.0
             cushion_val = cash_invested = 0.0
+            cash_open, to_brokerage, tax_paid = cash, 0.0, 0.0
+
+            # Last year's income tax falls due in April: a one-off bill, so it never
+            # sizes the cash cushion.
+            if taxes_on and dt.month == 4 and (dt.year - 1) in income_by_year:
+                tax_years.append(_tax_for(dt.year - 1))
+                tax_paid = tax_years[-1].total
+                income -= tax_paid
+                lump_out += tax_paid
 
             # Social Security
             if m >= ss_start_month:
@@ -1921,6 +2055,7 @@ class FireProjectionsEngine:
                             lump_out -= net_proceeds
                     else:
                         taxable += net_proceeds
+                        to_brokerage += net_proceeds
                     if not is_closed(s):  # a closed sale already happened: no moment ahead
                         sale_moments.append(ProjectionMilestone(
                             month=m, age=round(age, 1), kind="sale",
@@ -2225,6 +2360,22 @@ class FireProjectionsEngine:
             if cash <= 0 and cash_zero_month is None:
                 cash_zero_month = m
 
+            if taxes_on:
+                year_inc = income_by_year.setdefault(dt.year, YearIncome())
+                # Basis: eroded by inflation, raised by money coming in, used up by sales.
+                brokerage_basis = brokerage_basis * (1 - inflation / 12) + to_brokerage + rmd_redeposit
+                before_sales = taxable - cash_invested + taxable_draw
+                cost = (taxable_draw * min(1.0, brokerage_basis / before_sales)
+                        if before_sales > 0 else taxable_draw)
+                brokerage_basis += cash_invested - cost
+                year_inc.gains += taxable_draw - cost
+                year_inc.pretax += ira_draw
+                year_inc.foreign_pension += rrsp_draw / (1 - withheld)
+                year_inc.foreign_withheld += rrsp_draw / (1 - withheld) * withheld
+                year_inc.social_security += ss_inc
+                year_inc.interest += cash_interest + max(0.0, cash_open) * inflation / 12
+                year_inc.other += _taxed_source_income(m)
+
             # RE appreciation (configurable via projection.re_appreciation_rate)
             re_monthly_appr = re_appreciation_rate / 12
             re_income_prop *= (1 + re_monthly_appr)
@@ -2273,6 +2424,7 @@ class FireProjectionsEngine:
                     sepp_draw=round(sepp_part, 0),
                     cash_cushion=round(cushion_val, 0),
                     cash_invested=round(cash_invested, 0),
+                    tax_paid=round(tax_paid, 0),
                 ))
 
             if cash <= 0 and ira_b <= 0 and ira_a <= 0 and taxable <= 0 and roth <= 0:
@@ -2425,6 +2577,11 @@ class FireProjectionsEngine:
             "has_rental": any(src.income_type.value == "rental" for src in sources),
             "occupancy": rental_occupancy_rate,
             "has_events": bool(cf_by_month),
+            "taxes_on": taxes_on,
+            "tax_status": tax_status,
+            "tax_state": tax_state,
+            "tax_flat_state": float(tax_cfg.get("state_tax_rate") or 0),
+            "withheld": withheld,
         })
 
         return WealthPoolProjection(
@@ -2441,6 +2598,152 @@ class FireProjectionsEngine:
             cash_rule=cash_rule,
             milestones=moments,
             assumptions=assumptions,
+            taxes_on=taxes_on,
+            tax_years=tax_years,
+        )
+
+    async def projection_inputs(
+        self,
+        scenario_id: uuid_mod.UUID | None = None,
+        base_only: bool = False,
+    ) -> list[ProjectionInput]:
+        """The dollar figures project_wealth_pools starts from, each marked live (read
+        from the synced accounts, with the day it last changed) or typed (in the plan)."""
+        config = (await self.get_effective_config(scenario_id=scenario_id, base_only=True)
+                  if base_only else await self.get_effective_config(scenario_id=scenario_id))
+        ca = config.custom_assumptions or {}
+        today = date.today()
+        accounts = list((await self.db.execute(
+            select(Account).where(Account.include_in_net_worth == True)
+        )).scalars().all())
+        changed = await balance_changed_on(self.db, [a.id for a in accounts])
+        out: list[ProjectionInput] = []
+
+        def in_roles(roles) -> list[Account]:
+            return [a for a in accounts if (a.fire_role or "").lower().strip() in roles]
+
+        def live(key: str, label: str, accts: list[Account], value: float, detail: str = "") -> None:
+            on = latest(changed.get(a.id) for a in accts)
+            out.append(ProjectionInput(key=key, label=label, value=round(value), source="live", detail=detail,
+                                       accounts=[a.name for a in accts], changed_on=on.isoformat() if on else None))
+
+        def typed(key: str, label: str, value: float, detail: str = "", unit: str = "") -> None:
+            out.append(ProjectionInput(key=key, label=label, value=round(value), source="typed", detail=detail, unit=unit))
+
+        cash = in_roles(LIQUID_ROLES)
+        live("cash", "Cash", cash, (await self._compute_net_worth_breakdown()).liquid)
+        brokerage = float((ca.get("taxable_pool") or {}).get("starting_balance") or 0)
+        if brokerage:
+            typed("brokerage", "Brokerage", brokerage)
+
+        sepp, rrsp, roth = (ca.get(k) or {} for k in ("sepp", "rrsp", "roth_pool"))
+        for key, label, cfg, typed_value, keep, note in (
+            ("iras", "IRAs and 401(k)", sepp,
+             float(sepp.get("ira_a_balance") or 0) + float(sepp.get("ira_b_balance") or 0), 1.0, ""),
+            ("rrif", "RRSP, paid out as a RRIF", rrsp, float(rrsp.get("total_available") or 0),
+             1 - float(rrsp.get("withholding_rate") or 0), "After the tax withheld on the way out."),
+            ("roth", "Roth IRA", roth, float(roth.get("starting_balance") or 0), 1.0, ""),
+        ):
+            balance = live_pool_balance(cfg, accounts)
+            if balance is not None:
+                live(key, label, in_roles(roles_of(cfg)), balance * keep, note if keep != 1 else "")
+            elif typed_value:
+                typed(key, label, typed_value)
+
+        sales = [s for s in ca.get("property_sales") or [] if isinstance(s, dict)]
+        resolved = live_sale_entries(sales, accounts)
+        for stored, s in zip(sales, resolved):
+            if is_closed(s):
+                continue
+            name = str(s.get("key", "home")).replace("_", " ").title()
+            homes = [a for a in in_roles(roles_of(stored)) if a.is_asset]
+            loans = [a for a in in_roles(roles_of(stored)) if not a.is_asset]
+            loan = float(s.get("current_mortgage_balance") or 0)
+            for key, label, accts, value in (
+                ("home", f"{name}, value", homes, float(s.get("value") or 0)),
+                ("loan", f"{name}, loan", loans, loan),
+            ):
+                if accts:
+                    live(f"{key}_{s.get('key')}", label, accts, value)
+                elif value:
+                    typed(f"{key}_{s.get('key')}", label, value)
+        if private := in_roles(ILLIQUID_ROLES):
+            live("private", "Private investments", private,
+                 sum(a.current_balance if a.is_asset else -a.current_balance for a in private) / 100,
+                 "Can't be spent until an event below pays out.")
+
+        budget = _cents_to_dollars(await self._get_annual_spending(config)) / 12
+        if config.target_annual_spending:
+            typed("budget", "Monthly budget", budget, unit="month")
+        else:
+            out.append(ProjectionInput(key="budget", label="Monthly budget", value=round(budget), source="live",
+                                       detail="Your average over the last 12 months.", unit="month"))
+        for s in resolved:
+            if not is_closed(s) and not s.get("in_base_burn", True) and s.get("monthly_cost"):
+                typed(f"carry_{s.get('key')}", f"{str(s.get('key', 'home')).replace('_', ' ').title()}, on top of the budget",
+                      float(s["monthly_cost"]), unit="month")
+        if config.healthcare_monthly_cost:
+            typed("health", "Health insurance", _cents_to_dollars(config.healthcare_monthly_cost), unit="month")
+        if config.social_security_monthly:
+            typed("social_security", "Social Security", _cents_to_dollars(config.social_security_monthly),
+                  f"From {config.social_security_start_age or 67:g}.", unit="month")
+        for cf in sorted(await self._get_cashflow_events(), key=lambda e: e.date):
+            if sale_event_suppressed(cf, resolved) or not event_occurrence_dates(cf, today, date(today.year + 60, 1, 1)):
+                continue
+            odds = cf.probability if cf.probability is not None else 1.0
+            sign = 1 if cf.event_type == "income" else -1
+            detail = f"{'From' if cf.is_recurring else 'In'} {_fmt_month(max(cf.date, today))}"
+            if odds < 1:
+                detail += f", counted at {odds:.0%} of {_fmt_usd(event_amount_cents(cf) / 100)}"
+            value = sign * odds * event_amount_cents(cf) / 100
+            unit = {"quarterly": "quarter", "annual": "year"}.get(cf.recurrence or "", "month") if cf.is_recurring else ""
+            linked = [a for a in accounts if follows_account(cf) and a.id == cf.linked_account_id]
+            if linked:
+                live(f"event_{cf.id}", cf.name, linked, value, detail + ".")
+            else:
+                typed(f"event_{cf.id}", cf.name, value, detail + ".", unit=unit)
+        return out
+
+    async def paid_until(
+        self,
+        scenario_id: uuid_mod.UUID | None = None,
+        spending_override_cents: int | None = None,
+        base_only: bool = False,
+        taxes: bool | None = None,
+    ) -> PaidUntil:
+        """The age the plan's bills are paid until, with savings growing at a cautious
+        rate every year (projection.cautious_growth, default 3.5% after inflation: about
+        what the worst 36 years since 1928 gave 70% US stocks and 30% bonds).
+
+        The same engine, run to PAID_UNTIL_HORIZON at that one rate. Paid means cash
+        never ends a month below zero from there on for good: a stretch before 59½ that
+        recovers is counted in `short_months`, not taken as the end.
+        """
+        config = (await self.get_effective_config(scenario_id=scenario_id, base_only=True)
+                  if base_only else await self.get_effective_config(scenario_id=scenario_id))
+        rate = ((config.custom_assumptions or {}).get("projection") or {}).get("cautious_growth")
+        rate = DEFAULT_CAUTIOUS_GROWTH if rate is None else float(rate)
+        run = await self.project_wealth_pools(
+            end_age=PAID_UNTIL_HORIZON, bridge_months=12 * PAID_UNTIL_HORIZON, scenario_id=scenario_id,
+            spending_override_cents=spending_override_cents, base_only=base_only,
+            taxes=taxes, growth=rate,
+        )
+        if not run.points:
+            return PaidUntil(growth=rate, taxes_on=run.taxes_on)
+        short = [p.month for p in run.points if p.cash < -1]
+        # The stretch still open when the run stops is where the bills stop being paid.
+        last = run.points[-1].month
+        end = last if short and short[-1] == last else None
+        while end is not None and end - 1 in set(short):
+            end -= 1
+        if end is None:
+            end = run.money_runs_out_month
+        by_month = {p.month: p for p in run.points}
+        at = by_month.get(end) if end is not None else None
+        return PaidUntil(
+            age=at.age if at else None, date=at.date[:7] if at else None,
+            horizon_age=PAID_UNTIL_HORIZON, growth=rate, taxes_on=run.taxes_on,
+            short_months=sum(1 for m in short if end is None or m < end),
         )
 
     async def project_wealth_pools_for_scenario(
@@ -2592,8 +2895,10 @@ class FireProjectionsEngine:
             ).order_by(CashflowEvent.date).limit(6)
         )
         upcoming = []
-        for cf in cf_result.scalars().all():
-            amt = cf.amount_cents / 100.0 * cf.probability
+        upcoming_events = list(cf_result.scalars().all())
+        await attach_live_event_amounts(self.db, upcoming_events)
+        for cf in upcoming_events:
+            amt = event_amount_cents(cf) / 100.0 * cf.probability
             if cf.event_type == "expense":
                 amt = -amt
             upcoming.append(UpcomingEvent(

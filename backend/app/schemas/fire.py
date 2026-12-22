@@ -271,6 +271,7 @@ class WealthPoolPoint(BaseModel):
     sepp_draw: float = 0  # the 72(t) payment inside ira_draw
     cash_cushion: float = 0  # cash target this month (projection.cash_cushion_months); 0 when unset
     cash_invested: float = 0  # cash above the cushion moved to the brokerage (invest_cash_above_cushion)
+    tax_paid: float = 0  # last year's income tax, paid this month (April); inside event_expense
 
 
 class ProjectionMilestone(BaseModel):
@@ -291,6 +292,41 @@ class ProjectionAssumption(BaseModel):
     value: str  # display value: "6.5% a year", "6 months", "not counted"
     kind: str  # setting (from the plan) | rule (how the engine works) | limit (not modeled yet)
     is_default: bool = False  # a setting the user never set: the engine default is in use
+
+
+class ProjectionTaxYear(BaseModel):
+    """One calendar year's income tax: what it was on, and how much. Paid the April after."""
+    year: int
+    federal: float
+    state: float
+    total: float
+    pretax_withdrawals: float  # out of the 401(k) and IRAs
+    rrif: float  # before the tax withheld abroad
+    social_security: float  # the whole benefit; only part of it is taxed
+    gains: float  # profit on what was sold from the brokerage
+    interest: float
+
+
+class ProjectionInput(BaseModel):
+    """One dollar figure the projection starts from, and where it came from."""
+    key: str
+    label: str
+    value: float  # money out is negative
+    source: str  # "live" (read from the accounts) | "typed" (entered in the plan)
+    unit: str = ""  # "" = once or a balance; else per "month" | "quarter" | "year"
+    detail: str = ""
+    accounts: list[str] = []  # live: the accounts it adds up
+    changed_on: str | None = None  # live: the day the balance last moved, ISO
+
+
+class PaidUntil(BaseModel):
+    """The age the bills are paid until, at one cautious growth rate."""
+    age: float | None = None  # None = past horizon_age
+    date: str | None = None  # "YYYY-MM"
+    horizon_age: int = 95
+    growth: float  # real, a year
+    taxes_on: bool = False
+    short_months: int = 0  # months before that when cash ran short, then recovered
 
 
 class CashRule(BaseModel):
@@ -321,12 +357,19 @@ class WealthPoolProjection(BaseModel):
     cash_rule: CashRule | None = None
     milestones: list[ProjectionMilestone] = []
     assumptions: list[ProjectionAssumption] = []
+    # Income tax on withdrawals (projection.withdrawal_taxes), Dec 2026
+    taxes_on: bool = False
+    tax_years: list[ProjectionTaxYear] = []
+    # Filled by the API (each is its own pass over the plan)
+    paid_until: PaidUntil | None = None
+    inputs: list[ProjectionInput] = []
 
 
 class SpendingSensitivityPoint(BaseModel):
     monthly_spending: float  # dollars
     total_at_end: float
     cash_zero_month: int | None
+    paid_until: PaidUntil | None = None
 
 
 class PropertyCostLine(BaseModel):

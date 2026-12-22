@@ -61,8 +61,8 @@ export default function MoneySourcesChart({ plan, cursor, setCursor }: {
           onKeyDown={cursorKeys(12, cursor, lastMonth, setCursor)}>
           {table ? (
             <DataTable
-              head={["Year", "Age", "Spending", ...[...keys].map((k) => (k === "income" ? capitalizeFirst(sourceWord(plan, "income")) : NAMES[k].replace(/^From the |^From /, "").replace(/^./, (c) => c.toUpperCase()))), "Into brokerage", "Added to cash"]}
-              rows={ys.map((y) => [y.y, wholeAge(y.a), y.spend, ...keys.map((k) => sourceValue(y, k)), y.invested, y.toCash])}
+              head={["Year", "Age", "Spending", ...[...keys].map((k) => (k === "income" ? capitalizeFirst(sourceWord(plan, "income")) : NAMES[k].replace(/^From the |^From /, "").replace(/^./, (c) => c.toUpperCase()))), "Into brokerage", "Added to cash", ...(plan.taxesOn ? ["Income tax"] : [])]}
+              rows={ys.map((y) => [y.y, wholeAge(y.a), y.spend, ...keys.map((k) => sourceValue(y, k)), y.invested, y.toCash, ...(plan.taxesOn ? [y.tax] : [])])}
             />
           ) : (
             <svg width={g.W} height={g.H} role="img" aria-label="Sources of spending money by year">
@@ -144,6 +144,7 @@ function entryForYear(plan: Plan, keys: SourceKey[], y: YearRow): ReadoutEntry {
     bad: k === "unpaid" && sourceValue(y, k) > 50,
   }));
   rows.push({ key: "tick", value: money(y.spend), name: "Spending" });
+  if (plan.taxesOn) rows.push({ value: money(y.tax), name: "of it income tax", muted: y.tax <= 50 });
   if (y.invested > 500) rows.push({ value: money(y.invested), name: "Put into the brokerage", total: true, muted: true });
   if (y.repaid > 500) rows.push({ value: money(y.repaid), name: "Pays back earlier unpaid bills", total: true, muted: true });
   if (y.toCash > 500) rows.push({ value: money(y.toCash), name: "Added to cash", total: true, muted: true });

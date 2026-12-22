@@ -414,6 +414,9 @@ function EventRow({
         >
           {evt.event_type === "income" ? "+" : "-"}
           {formatCurrency(evt.amount)}
+          {evt.live_amount_cents != null && (
+            <span className="block text-[10px] font-normal text-[var(--text-secondary)]">today's balance</span>
+          )}
         </span>
         <span
           className="inline-block px-1.5 py-0.5 rounded text-[9px] uppercase tracking-wider"

@@ -46,6 +46,7 @@ export default function FireConfigPage() {
     household_size: "1",
     cost_basis_pct: "60",
     state_of_residence: "",
+    withdrawal_taxes: false,
     // Projection assumptions (stored in custom_assumptions.projection)
     // ALL RATES ARE REAL (after inflation, in today's dollars)
     surplus_investment_rate: "4",
@@ -107,6 +108,7 @@ export default function FireConfigPage() {
         household_size: (tax?.household_size as number)?.toString() || "1",
         cost_basis_pct: (tax?.cost_basis_pct as number) != null ? ((tax!.cost_basis_pct as number) * 100).toString() : "60",
         state_of_residence: (tax?.state as string) || "",
+        withdrawal_taxes: proj?.withdrawal_taxes === true,
         // Projection assumptions — read from saved config or use defaults
         surplus_investment_rate: proj?.surplus_investment_rate != null ? ((proj.surplus_investment_rate as number) * 100).toString() : "4",
         cash_reserve_months: (proj?.cash_reserve_months as number)?.toString() || "12",
@@ -170,6 +172,7 @@ export default function FireConfigPage() {
         state_tax_rate: form.state_tax_rate ? parseFloat(form.state_tax_rate) : null,
       },
       projection: {
+        withdrawal_taxes: form.withdrawal_taxes || null, // null deletes the key: tax off
         surplus_investment_rate: pf(form.surplus_investment_rate, 4) / 100,
         cash_reserve_months: parseInt(form.cash_reserve_months) || 12,
         cash_savings_rate_early: pf(form.cash_savings_rate_early, 1) / 100,
@@ -407,6 +410,16 @@ export default function FireConfigPage() {
               <span className="text-[10px] text-[var(--text-secondary)] mt-1 block">% of taxable accounts that is cost basis (not taxed on withdrawal)</span>
             </div>
           </div>
+          <label className="flex items-start gap-2.5 mt-4 pt-4 border-t border-[var(--border)] cursor-pointer">
+            <input type="checkbox" className="mt-0.5" checked={form.withdrawal_taxes} onChange={(e) => setForm(f => ({ ...f, withdrawal_taxes: e.target.checked }))} />
+            <span className="text-sm text-[var(--text-primary)]">
+              Take income tax out of the Retirement projection
+              <span className="block text-[11px] text-[var(--text-secondary)] mt-0.5">
+                Each year's withdrawals, Social Security, brokerage profit and interest are taxed, and the bill is paid the next April.
+                Oregon (OR) uses its own brackets; other states use the flat rate above.
+              </span>
+            </span>
+          </label>
         </div>
 
         {/* Projection Assumptions */}
@@ -745,6 +758,8 @@ function PropertySaleCard({ sale }: { sale: Record<string, unknown> }) {
     </div>
   );
 
+  // balance_from_roles: the projection reads the home and its loan from the accounts
+  const live = ((sale.balance_from_roles as string[] | undefined)?.length ?? 0) > 0;
   const monthlyCost = num(sale.monthly_cost);
   const postSaleRent = num(sale.post_sale_rent);
   const monthlyIncome = num(sale.monthly_income);
@@ -754,7 +769,7 @@ function PropertySaleCard({ sale }: { sale: Record<string, unknown> }) {
       <h4 className="text-[11px] uppercase tracking-wider text-[var(--text-secondary)] mb-2">{title} Sale</h4>
       <div className="space-y-1 text-xs">
         <Row label="Sale timing" value={planMonth(sale.sale_date, sale.sale_month).label} />
-        <Row label="Est. value" value={money(sale.value)} color="green" />
+        <Row label="Est. value" value={live ? "from your account" : money(sale.value)} color="green" />
         <Row label="Cost basis" value={money(sale.cost_basis)} />
         {monthlyCost != null && monthlyCost > 0 && (
           <Row label="Carrying cost" value={`-$${monthlyCost.toLocaleString()}/mo`} color="red" />

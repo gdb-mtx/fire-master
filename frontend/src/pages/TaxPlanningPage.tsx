@@ -11,6 +11,7 @@ import {
 } from "../api/queries";
 import type { SeppParams } from "../api/queries";
 import Layout from "../components/Layout";
+import InfoTip from "../components/InfoTip";
 import {
   AreaChart,
   Area,
@@ -518,7 +519,7 @@ export default function TaxPlanningPage() {
             label="Monte Carlo"
             value={monteCarlo ? `${monteCarlo.success_rate}%` : "—"}
             color={successColor}
-            sub={monteCarlo ? `${monteCarlo.total_runs.toLocaleString()} simulations` : "Loading..."}
+            sub={monteCarlo ? `${monteCarlo.total_runs.toLocaleString()} simulations, before tax` : "Loading..."}
           />
         </div>
 
@@ -528,7 +529,12 @@ export default function TaxPlanningPage() {
           <div className="lg:col-span-2 bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-sm font-medium text-[var(--text-secondary)]">
-                Monte Carlo Simulation
+                Monte Carlo Simulation, before tax
+                <InfoTip label="Monte Carlo, before tax">
+                  The share of simulated markets in which the plan's bills are paid to the end. It treats
+                  everything you own as one portfolio and takes no income tax out, so it reads better than the
+                  Retirement page does with tax on.
+                </InfoTip>
               </h3>
               {monteCarlo && (
                 <div className="flex items-center gap-2">
@@ -843,6 +849,12 @@ export default function TaxPlanningPage() {
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-sm font-medium text-[var(--text-secondary)]">
                 Withdrawal Sequence
+                <InfoTip label="Withdrawal Sequence">
+                  A year-by-year sketch: taxable money first, then tax-deferred, then Roth, with conversions
+                  filling the bracket. It pays the plan's own bills (homes, health insurance, the step-down with
+                  age), but treats homes and private investments as money you can draw at any time, and leaves
+                  one-time money out. The Retirement page has the full plan.
+                </InfoTip>
               </h3>
               <div className="flex items-center gap-4">
                 <div className="text-right">

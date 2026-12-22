@@ -331,13 +331,15 @@ export function useRetirementProjection(
   plan: string = "active",
   spendingOverride?: number,
   enabled = true,
+  taxes?: boolean, // preview with or without tax on withdrawals; unset = the plan's own setting
 ) {
   const params = new URLSearchParams({ bridge_months: "1200" });
+  if (taxes != null) params.set("taxes", String(taxes));
   if (plan === "base") params.set("base", "true");
   else if (plan !== "active") params.set("scenario_id", plan);
   if (spendingOverride != null) params.set("spending_override", String(spendingOverride));
   return useQuery({
-    queryKey: ["fire", "wealth-projection", "monthly", plan, spendingOverride ?? "default"],
+    queryKey: ["fire", "wealth-projection", "monthly", plan, spendingOverride ?? "default", taxes ?? "saved"],
     queryFn: () =>
       fetchJSON<WealthPoolProjection>(`${BASE}/fire/wealth-projection?${params.toString()}`),
     enabled,
@@ -358,11 +360,12 @@ export function useBridgeProjection(spendingOverride?: number) {
   });
 }
 
-export function useSpendingSensitivity() {
+export function useSpendingSensitivity(taxes?: boolean) {
   return useQuery({
-    queryKey: ["fire", "spending-sensitivity"],
+    queryKey: ["fire", "spending-sensitivity", taxes ?? "saved"],
     queryFn: () =>
-      fetchJSON<SpendingSensitivity>(`${BASE}/fire/spending-sensitivity`),
+      fetchJSON<SpendingSensitivity>(`${BASE}/fire/spending-sensitivity${taxes != null ? `?taxes=${taxes}` : ""}`),
+    placeholderData: (prev) => prev,
   });
 }
 

@@ -12,7 +12,7 @@ import {
 import Layout from "../components/Layout";
 import InfoTip from "../components/InfoTip";
 import { formatCurrency as fmt, fmtCompact } from "../utils/formatting";
-import type { Milestone, SpendingSensitivity } from "../types/fire";
+import type { Milestone, ProjectionAssumption, SpendingSensitivity } from "../types/fire";
 import { fmtMonthYear } from "../utils/dates";
 import "../components/retirement/retirement.css";
 import { bridgeAnswer, holdingsAnswer, sourcesAnswer, toPlan, verdictWords } from "../components/retirement/model";
@@ -22,6 +22,9 @@ import BridgeCashChart from "../components/retirement/BridgeCashChart";
 import MoneySourcesChart from "../components/retirement/MoneySourcesChart";
 import HoldingsChart from "../components/retirement/HoldingsChart";
 import HowItWorks from "../components/retirement/HowItWorks";
+import PlanChapters from "../components/retirement/PlanChapters";
+import WhatItRunsOn from "../components/retirement/WhatItRunsOn";
+import { toChapters } from "../components/retirement/story";
 import { ComparePicker, ScenarioSelector } from "../components/retirement/PlanControls";
 import { money } from "../components/retirement/format";
 
@@ -183,11 +186,18 @@ function SpendingSensitivityCard({
   baseOverride,
   onBaseChange,
   sensitivity,
+  endAge,
+  assumptions,
 }: {
   baseOverride: number | null;
   onBaseChange: (v: number | null) => void;
   sensitivity: SpendingSensitivity | undefined;
+  endAge: number;
+  assumptions: ProjectionAssumption[];
 }) {
+  // The plan's own step-down with age: "To 85% of today's spending at 70, and 75% at 80".
+  const steps = assumptions.find((a) => a.key === "spending_steps")?.detail.split(". ")[0].replace(/^To/, "to");
+  const cautious = sensitivity?.points.find((pt) => pt.paid_until)?.paid_until;
   const currentBase = sensitivity?.base_monthly ?? 0;
   const healthcare = sensitivity?.healthcare_monthly ?? 0;
   const b = sensitivity?.breakdown;
@@ -338,8 +348,8 @@ function SpendingSensitivityCard({
                 )}
               </span>
             ))}
-            Healthcare ${healthcare.toLocaleString()}/mo added pre-65, drops at Medicare.
-            Spending phases: 85% at 70, 75% at 80.
+            Healthcare ${healthcare.toLocaleString()}/mo is added until Medicare.
+            {steps && <> Spending steps down {steps}.</>}
           </div>
         </div>
       )}
@@ -376,8 +386,8 @@ function SpendingSensitivityCard({
           <div className="mt-3 text-[10px] text-[var(--text-secondary)] opacity-60 leading-relaxed">
             After primary property sale: −${b.primary_property_all_in.toLocaleString()} +${b.post_sale_rent.toLocaleString()} rent.
             After secondary sells: −${b.secondary_property_cost.toLocaleString()}.
-            Healthcare ${healthcare.toLocaleString()}/mo added pre-65, drops at Medicare.
-            Spending phases: 85% at 70, 75% at 80.
+            Healthcare ${healthcare.toLocaleString()}/mo is added until Medicare.
+            {steps && <> Spending steps down {steps}.</>}
           </div>
         </div>
       )}
@@ -386,7 +396,12 @@ function SpendingSensitivityCard({
       {sensitivity?.points && sensitivity.points.length > 0 && (
         <div className="pt-4 border-t border-[var(--border)]">
           <div className="text-[11px] uppercase tracking-wider text-[var(--text-secondary)] mb-3">
-            Impact on Wealth at 82
+            What each budget leads to
+            <InfoTip label="What each budget leads to">
+              The large figure is what you own at {endAge}, with the plan's usual growth.
+              {cautious && <> Below it: how long the bills are paid if savings grow only {Math.round(cautious.growth * 1000) / 10}% a year, {cautious.taxes_on ? "after" : "before"} tax.</>}
+              {" "}Pick one to see the whole page at that budget; nothing is saved.
+            </InfoTip>
           </div>
           <div className="grid grid-cols-3 md:grid-cols-5 gap-1.5">
             {sensitivity.points.map((pt, i) => {
@@ -416,6 +431,11 @@ function SpendingSensitivityCard({
                   >
                     {fmtCompact(pt.total_at_end)}
                   </div>
+                  {pt.paid_until && (
+                    <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                      paid {pt.paid_until.age == null ? `past ${pt.paid_until.horizon_age}` : `until ${Math.floor(pt.paid_until.age)}`}
+                    </div>
+                  )}
                   {isCurrent && !isSelected && (
                     <div className="text-[9px] uppercase tracking-wider text-[var(--text-secondary)] mt-1">
                       current
@@ -456,7 +476,10 @@ export default function RetirementPage() {
   const { data: readiness } = useFireReadiness();
   const { data: milestones } = useMilestones();
   const { data: bridge } = useBridgeStatus();
-  const { data: sensitivity } = useSpendingSensitivity();
+  // With or without tax on withdrawals: a preview from "Before you rely on this",
+  // never saved. null = the plan's own setting.
+  const [taxes, setTaxes] = useState<boolean | null>(null);
+  const { data: sensitivity } = useSpendingSensitivity(taxes ?? undefined);
   const { data: scenarios } = useScenarios();
 
   // Spending what-if from the card under "More detail" — ephemeral, never saved.
@@ -468,7 +491,7 @@ export default function RetirementPage() {
   }, [baseOverride]);
   const spendingOverrideCents = debouncedOverride != null ? Math.round(debouncedOverride * 12 * 100) : undefined;
 
-  const { data: projection, isLoading, isPlaceholderData } = useRetirementProjection("active", spendingOverrideCents);
+  const { data: projection, isLoading, isPlaceholderData } = useRetirementProjection("active", spendingOverrideCents, true, taxes ?? undefined);
   // Between a keystroke and its answer the last projection stays on screen, dimmed.
   const updating = baseOverride !== debouncedOverride || isPlaceholderData;
 
@@ -478,7 +501,7 @@ export default function RetirementPage() {
   const compareValid = compareId !== "" && !!scenarios &&
     (compareId === "base" ? !!active : scenarios.some((s) => s.id === compareId && !s.is_active));
   const compareName = !compareValid ? "" : compareId === "base" ? "Base plan" : scenarios!.find((s) => s.id === compareId)!.name;
-  const { data: compareProjection } = useRetirementProjection(compareValid ? compareId : "active", undefined, compareValid);
+  const { data: compareProjection } = useRetirementProjection(compareValid ? compareId : "active", undefined, compareValid, taxes ?? undefined);
   const pickCompare = (v: string) => { setCompareId(v); writeCompare(v); };
 
   const plan = useMemo(
@@ -490,11 +513,14 @@ export default function RetirementPage() {
     [compareValid, compareProjection, compareName],
   );
 
-  // One time cursor shared by the three charts. It opens on the first moment
-  // that moves money (a sale or one-time money) in the next five years.
+  const chapters = useMemo(() => (plan ? toChapters(plan) : []), [plan]);
+
+  // One time cursor shared by the chapters and the three charts. It opens on the first
+  // moment that moves money (a sale or one-time money) in the next five years.
   const [cursor, setCursor] = useState<number | null>(null);
   const firstMoment = plan?.milestones.find((x) => (x.kind === "sale" || x.kind === "money") && x.month < 60)?.month ?? 0;
   const at = cursor ?? firstMoment;
+  const chapter = Math.max(0, chapters.findIndex((c) => at >= c.from && at <= c.to));
 
   const words = useMemo(() => (plan ? verdictWords(plan, compare) : null), [plan, compare]);
   const bridgeA = useMemo(() => (plan ? bridgeAnswer(plan) : null), [plan]);
@@ -527,7 +553,15 @@ export default function RetirementPage() {
         {plan && words && bridgeA && (
           <div className={"rt-answers" + (updating ? " is-updating" : "")} aria-busy={updating}>
             <Verdict words={words} />
-            <BeforeYouRely />
+            <BeforeYouRely plan={plan} onTaxes={(on) => setTaxes((was) => (was == null ? on : null))} />
+            <WhatItRunsOn items={projection?.inputs ?? []} />
+
+            <section className="rt-q" aria-labelledby="q-own">
+              <h2 id="q-own">How does the plan play out?</h2>
+              <p className="answer">{holdingsAnswer(plan)}</p>
+              <HoldingsChart plan={plan} compare={compare} chapters={chapters} cursor={at} setCursor={setCursor} />
+              <PlanChapters chapters={chapters} active={chapter} onPick={setCursor} />
+            </section>
 
             <section className="rt-q" aria-labelledby="q-bridge">
               <h2 id="q-bridge">Does cash hold through the next five years?</h2>
@@ -541,24 +575,20 @@ export default function RetirementPage() {
               <MoneySourcesChart plan={plan} cursor={at} setCursor={setCursor} />
             </section>
 
-            <section className="rt-q" aria-labelledby="q-own">
-              <h2 id="q-own">What do you own along the way?</h2>
-              <p className="answer">{holdingsAnswer(plan)}</p>
-              <HoldingsChart plan={plan} compare={compare} cursor={at} setCursor={setCursor} />
-            </section>
-
             <HowItWorks items={projection?.assumptions ?? []} />
           </div>
         )}
 
         <section className="rt-more" aria-labelledby="rt-more-h">
           <h2 id="rt-more-h">More detail</h2>
-          <p>The cards from before the redesign, unchanged. Editing the monthly budget below reruns everything above.</p>
+          <p>The cards from before the redesign. Editing the monthly budget below reruns everything above.</p>
           <div className="space-y-6">
             <SpendingSensitivityCard
               baseOverride={baseOverride}
               onBaseChange={setBaseOverride}
               sensitivity={sensitivity}
+              endAge={projection?.end_age ?? 82}
+              assumptions={projection?.assumptions ?? []}
             />
 
             {/* Bridge Status — Two Column */}
@@ -789,10 +819,14 @@ export default function RetirementPage() {
         {/* Fixed to the corner of the view: it shows wherever you are (the budget
             field is far below the charts) and never pushes the page down under
             the cursor, as it did when it was inserted above the verdict. */}
-        {debouncedOverride != null && (
+        {(debouncedOverride != null || taxes != null) && (
           <div className="rt-note" role="status">
-            <span>Showing this plan at <b className="num">{money(debouncedOverride)}</b> a month of spending, not your saved number.</span>
-            <button type="button" onClick={() => setBaseOverride(null)}>Back to the saved plan</button>
+            <span>
+              Showing this plan
+              {debouncedOverride != null && <> at <b className="num">{money(debouncedOverride)}</b> a month of spending</>}
+              {taxes != null && <> {taxes ? "with" : "without"} income tax on withdrawals</>}. Nothing is saved.
+            </span>
+            <button type="button" onClick={() => { setBaseOverride(null); setTaxes(null); }}>Back to the saved plan</button>
           </div>
         )}
       </div>
