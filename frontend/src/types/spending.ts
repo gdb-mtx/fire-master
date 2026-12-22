@@ -84,7 +84,9 @@ export interface TrackerMonthSummary {
   status: "under_pace" | "on_pace" | "over_pace";
 }
 
+/** One payment the Adjusted view leaves out. */
 export interface PlannedExclusion {
+  kind: "planned_event" | "health_insurance";
   event_name: string;
   event_amount: number;
   matched_transaction_id: string;
@@ -116,7 +118,9 @@ export interface TrackerSummary {
   categories: TrackerCategoryItem[];
   months: TrackerMonthSummary[];
 
+  /** true = the Adjusted view: the list below is left out of every figure */
   exclude_planned: boolean;
+  /** what Adjusted leaves out, listed in both views, newest first */
   planned_exclusions: PlannedExclusion[];
 }
 

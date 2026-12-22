@@ -170,9 +170,9 @@ async def test_monte_carlo_spends_the_same_money(frozen_today_mc):  # noqa: F811
 
 # ── The Tracker's target ─────────────────────────────────────────────────────
 
-async def _target(config):
+async def _target(config, **kw):
     with patch.object(FireProjectionsEngine, "get_effective_config", AsyncMock(return_value=config)):
-        return await SpendingEngine(MagicMock()).get_plan_tracker_target()
+        return await SpendingEngine(MagicMock()).get_plan_tracker_target(**kw)
 
 
 @pytest.mark.asyncio
@@ -182,6 +182,9 @@ async def test_tracker_target_is_the_plan_less_homes_plus_health():
     target, lines = await _target(config)
     assert target == 7_000 - 1_000 + 600  # the home carried on top was never in the budget
     assert [round(x.amount) for x in lines] == [7_000, -1_000, 600]
+    # Adjusted leaves the premiums out of spending, so the target drops their line too.
+    target, lines = await _target(config, adjusted=True)
+    assert target == 6_000 and [round(x.amount) for x in lines] == [7_000, -1_000]
 
 
 @pytest.mark.asyncio

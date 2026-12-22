@@ -142,6 +142,8 @@ class TrackerMonthSummary(BaseModel):
 
 
 class PlannedExclusion(BaseModel):
+    """One payment the Adjusted view leaves out."""
+    kind: str = "planned_event"  # "planned_event" | "health_insurance"
     event_name: str
     event_amount: float
     matched_transaction_id: str
@@ -182,7 +184,7 @@ class TrackerSummaryResponse(BaseModel):
     # Monthly history since start
     months: list[TrackerMonthSummary]
 
-    # Planned event exclusions
+    # What the Adjusted view leaves out, listed in both views; exclude_planned = applied
     exclude_planned: bool = False
     planned_exclusions: list[PlannedExclusion] = []
 

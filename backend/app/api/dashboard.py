@@ -20,8 +20,16 @@ async def get_dashboard_summary(
     engine = NetWorthEngine(db)
     net_worth = await engine.calculate_current()
 
+    # The list shows what net worth is made of: a sold home and its paid-off loan
+    # (kept for their history), manual-entry holders and the system account that
+    # carries imported history are left out. They stay in the database.
     result = await db.execute(
-        select(Account).order_by(Account.is_asset.desc(), Account.current_balance.desc())
+        select(Account)
+        .where(
+            Account.include_in_net_worth == True,
+            func.coalesce(Account.fire_role, "") != "system",
+        )
+        .order_by(Account.is_asset.desc(), Account.current_balance.desc())
     )
     accounts = result.scalars().all()
 

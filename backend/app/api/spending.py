@@ -123,7 +123,7 @@ async def get_tracker_categories(
 async def get_tracker_transactions(
     category: str | None = Query(None),
     month: str | None = Query(None, pattern=r"^\d{4}-\d{2}$"),
-    limit: int = Query(50, ge=1, le=200),
+    limit: int = Query(50, ge=1, le=1000),  # a whole month, so vendor totals are whole
     offset: int = Query(0, ge=0),
     exclude_planned: bool = Query(False),
     _user: str = Depends(get_current_user),

@@ -25,6 +25,8 @@ import { formatCurrency as fmt, fmtCompact } from "../utils/formatting";
 import { CHART_COLORS, TOOLTIP_STYLE } from "../utils/theme";
 import { parseLocalDate } from "../utils/dates";
 import InfoTip from "../components/InfoTip";
+import Segmented from "../components/Segmented";
+import ExpenseFeed from "../components/tracker/ExpenseFeed";
 import type { PlannedExclusion } from "../types/spending";
 
 function statusColor(status: string): string {
@@ -44,23 +46,21 @@ function exclusionsIn(all: PlannedExclusion[], month: string): PlannedExclusion[
   return all.filter((ex) => ex.matched_date.startsWith(month));
 }
 
+const shortDate = (iso: string) =>
+  parseLocalDate(iso).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+
 /**
- * What "Adjusted" removed: payments matched to planned expense events
- * (amount ±10%, date ±7 days), so one-offs budgeted as events don't count as
- * lifestyle spending. Matching runs once over the whole tracker window.
+ * What "Adjusted" removed: health insurance premiums, and payments matched to
+ * planned expense events (amount ±10%, date ±7 days), so fixed bills and one-offs
+ * the plan carries elsewhere don't count as lifestyle spending. The InfoTip beside
+ * the switch lists every one of them, so an empty month says nothing here.
  */
 function ExclusionList({ items, when }: { items: PlannedExclusion[]; when: string }) {
-  if (items.length === 0) {
-    return (
-      <div className="mt-3 text-[11px] text-[var(--text-secondary)]">
-        Adjusted: no planned-event payments excluded {when}.
-      </div>
-    );
-  }
+  if (items.length === 0) return null;
   return (
     <div className="mt-3 px-3 py-2 rounded-md bg-[rgba(0,212,170,0.06)] border border-[rgba(0,212,170,0.15)]">
       <div className="text-[11px] text-[var(--green)] font-medium mb-1">
-        Excluding {items.length} planned-event payment{items.length > 1 ? "s" : ""} {when}:
+        Left out {when}:
       </div>
       {items.map((ex) => (
         <div key={ex.matched_transaction_id} className="text-[11px] text-[var(--text-secondary)] flex items-center gap-2">
@@ -68,7 +68,7 @@ function ExclusionList({ items, when }: { items: PlannedExclusion[]; when: strin
           <span className="font-mono">{fmt(ex.matched_amount)}</span>
           <span className="opacity-60">
             {ex.matched_merchant && `(${ex.matched_merchant})`}{" "}
-            {parseLocalDate(ex.matched_date).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
+            {shortDate(ex.matched_date)}
           </span>
         </div>
       ))}
@@ -79,14 +79,14 @@ function ExclusionList({ items, when }: { items: PlannedExclusion[]; when: strin
 export default function SpendingTrackerPage() {
   const [categoryFilter, setCategoryFilter] = useState<string | undefined>();
   const [selectedMonth, setSelectedMonth] = useState<string | undefined>();
-  const [excludePlanned, setExcludePlanned] = useState(false);
+  const [excludePlanned, setExcludePlanned] = useState(true);
 
   const { data: tracker, isLoading } = useTrackerSummary(excludePlanned);
   const { data: daily } = useTrackerDaily(selectedMonth, excludePlanned);
   const { data: txData } = useTrackerTransactions(
     categoryFilter,
     selectedMonth,
-    100,
+    1000, // the whole month: vendor totals need every row
     0,
     excludePlanned,
   );
@@ -161,22 +161,34 @@ export default function SpendingTrackerPage() {
         <div className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-6">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between mb-4">
             <div>
-              <div className="flex items-center gap-3 mb-1">
+              <div className="flex flex-wrap items-center gap-3 mb-1">
                 <h2 className="text-sm uppercase tracking-wider text-[var(--text-secondary)]">
                   Non-Housing Spending &middot; {currentMonthLabel}
                 </h2>
-                {/* Exclude planned toggle */}
-                <button
-                  onClick={() => setExcludePlanned(!excludePlanned)}
-                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-medium uppercase tracking-wider transition-all ${
-                    excludePlanned
-                      ? "bg-[rgba(0,212,170,0.15)] text-[var(--green)] border border-[rgba(0,212,170,0.3)]"
-                      : "bg-[var(--bg-secondary)] text-[var(--text-secondary)] border border-[var(--border)] hover:text-[var(--text-primary)] hover:border-[var(--green)]"
-                  }`}
-                >
-                  <span className={`inline-block w-1.5 h-1.5 rounded-full ${excludePlanned ? "bg-[var(--green)]" : "bg-[var(--text-secondary)] opacity-40"}`} />
-                  {excludePlanned ? "Adjusted" : "Raw"}
-                </button>
+                <span className="flex items-center">
+                  <Segmented
+                    value={excludePlanned ? "adjusted" : "raw"}
+                    onChange={(v) => setExcludePlanned(v === "adjusted")}
+                    options={[
+                      { value: "adjusted", label: "Adjusted" },
+                      { value: "raw", label: "Raw" },
+                    ]}
+                  />
+                  <InfoTip label="What Adjusted leaves out">
+                    <p>Health insurance, and payments already planned as Runway events. Raw counts them.</p>
+                    {tracker.planned_exclusions.map((ex) => (
+                      <div key={ex.matched_transaction_id} className="flex justify-between gap-3">
+                        <span>
+                          {shortDate(ex.matched_date)} &middot; {ex.event_name}
+                          {ex.matched_merchant && ` (${ex.matched_merchant})`}
+                        </span>
+                        <span className="font-mono">{fmt(ex.matched_amount)}</span>
+                      </div>
+                    ))}
+                    {tracker.planned_exclusions.length === 0 && <p>Nothing so far.</p>}
+                    <p>Neither view counts homes, taxes or transfers.</p>
+                  </InfoTip>
+                </span>
               </div>
               <div className="flex items-baseline gap-3">
                 <span
@@ -303,13 +315,13 @@ export default function SpendingTrackerPage() {
         {/* DAILY ACCUMULATION CHART — The signature viz                   */}
         {/* ============================================================ */}
         <div className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
             <h3 className="text-sm font-medium text-[var(--text-secondary)]">
               Daily Spending Accumulation
             </h3>
             {/* Month selector from tracker months */}
             {tracker.months.length > 1 && (
-              <div className="flex gap-1">
+              <div className="flex flex-wrap gap-1">
                 {tracker.months.map((m) => {
                   const label = new Date(m.month + "-01T12:00:00").toLocaleDateString(
                     "en-US",
@@ -603,92 +615,18 @@ export default function SpendingTrackerPage() {
         {/* ============================================================ */}
         {/* TRANSACTION FEED — Every dollar, visible                      */}
         {/* ============================================================ */}
-        <div className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="text-sm font-medium text-[var(--text-secondary)]">
-              Every Expense{" "}
-              {categoryFilter && (
-                <span className="text-[var(--blue)]">
-                  &middot; {categoryFilter}
-                </span>
-              )}
-            </h3>
-            {txData && (
-              <span className="text-xs text-[var(--text-secondary)]">
-                {txData.total_count} transactions &middot;{" "}
-                {fmt(txData.total_amount)}
-              </span>
-            )}
-          </div>
-
-          {txData && txData.transactions.length > 0 ? (
-            <div className="space-y-0.5 max-h-[480px] overflow-y-auto pr-1">
-              {txData.transactions.map((tx) => (
-                <div
-                  key={tx.id}
-                  className="group flex items-center justify-between py-2 px-3 rounded hover:bg-[var(--bg-secondary)] transition-colors"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    {/* Date */}
-                    <span className="text-xs text-[var(--text-secondary)] font-mono w-[68px] shrink-0">
-                      {new Date(tx.date + "T00:00:00").toLocaleDateString(
-                        "en-US",
-                        { month: "short", day: "numeric" },
-                      )}
-                    </span>
-                    {/* Merchant */}
-                    <span className="text-sm text-[var(--text-primary)] truncate max-w-[240px]">
-                      {tx.merchant || "—"}
-                    </span>
-                    {/* Category badge */}
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
-                        tx.is_discretionary
-                          ? "bg-[rgba(255,192,77,0.15)] text-[var(--yellow)]"
-                          : "bg-[rgba(136,136,160,0.15)] text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {tx.category}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-3 shrink-0 ml-3">
-                    {/* Move to property — pulls a leaked property charge out of the Tracker */}
-                    {properties && properties.length > 0 && (
-                      <select
-                        value=""
-                        title="Assign to a property (removes it from the Tracker)"
-                        onChange={(e) => {
-                          if (!e.target.value) return;
-                          reassign.mutate({
-                            txId: tx.id,
-                            propertyId: e.target.value,
-                            category: tx.amount >= 0 ? "Rental Income" : "Other",
-                          });
-                        }}
-                        className="input opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-[11px]"
-                      >
-                        <option value="">→ property…</option>
-                        {properties.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    {/* Amount */}
-                    <span className="text-sm font-mono font-medium text-[var(--text-primary)]">
-                      {fmt(tx.amount)}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="flex items-center justify-center h-[120px] text-[var(--text-secondary)] text-sm">
-              {txData ? "No transactions found" : "Loading..."}
-            </div>
-          )}
-        </div>
+        <ExpenseFeed
+          data={txData}
+          categoryFilter={categoryFilter}
+          properties={properties}
+          onAssign={(tx, propertyId) =>
+            reassign.mutate({
+              txId: tx.id,
+              propertyId,
+              category: "Other", // only expenses and refunds reach the Tracker, never rent
+            })
+          }
+        />
       </div>
     </Layout>
   );

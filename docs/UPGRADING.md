@@ -32,13 +32,21 @@ docker compose exec backend uv run python ../scripts/upgrade_check.py
 ## December 2026 — the same bills on every page
 
 **In short:** two projections and the Tracker measured you against less than your plan spends.
+The Tracker is also easier to review, and the Dashboard stops listing accounts you no longer have.
 
 - **Timeline and Monte Carlo** (Retirement top strip, Tax Planning): they now pay for each home
   as your plan treats it, and Monte Carlo also pays health insurance until Medicare. Both ran on
   the bare budget. A plan with neither reads as before.
-- **Tracker:** the monthly target comes from your plan: your budget, less homes inside it
-  (the Tracker leaves homes out), plus health insurance. It was a fixed $5,000. The "i" next to
-  it shows the sum. With no budget in Settings it stays $5,000.
+- **Tracker, target:** it comes from your plan: your budget, less homes inside it (the Tracker
+  leaves homes out). It was a fixed $5,000. The "i" next to it shows the sum. With no budget in
+  Settings it stays $5,000.
+- **Tracker, Adjusted and Raw:** the page now opens on Adjusted, which leaves out health
+  insurance as well as payments you planned as events. Raw counts both, and its target adds
+  health insurance. The "i" next to the switch lists every payment left out.
+- **Tracker, Every Expense:** grouped by vendor, largest total first; click a vendor to see its
+  payments, or switch to By date. It loads the whole month (it used to stop at 100 rows).
+  Moving an expense to a property files it under Other; it used to file it as Rental Income.
+- **Dashboard:** the account list shows only accounts that count in net worth.
 
 No migration. **Expect a lower Monte Carlo success rate** if you carry a home on top of your
 budget or pay for health insurance: the old one described a cheaper life.
@@ -56,7 +64,10 @@ In the base plan's `custom_assumptions`. Scenarios inherit the first two; a scen
 ### For agents: API changes
 
 - `GET /api/spending/tracker` and `/tracker/daily`: `monthly_target` is optional; left out, it
-  comes from the plan. The summary gains `target_lines`.
+  comes from the plan. The summary gains `target_lines`. `exclude_planned=true` also leaves out
+  health insurance; `planned_exclusions` is filled either way, each with a `kind`.
+- `GET /api/spending/tracker/transactions`: `limit` goes up to 1000.
+- `GET /api/dashboard/summary`: `accounts` and `account_count` cover only what net worth counts.
 - `GET /api/tax/monte-carlo` `assumptions.spending`; `wealth-projection` `assumptions` gains
   `retirement_balances` and `rrsp_growth`.
 

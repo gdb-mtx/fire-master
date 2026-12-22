@@ -5,7 +5,7 @@ import logging
 from collections import defaultdict
 from datetime import date, timedelta
 
-from sqlalchemy import func, select, text, and_
+from sqlalchemy import func, select, text, and_, not_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.cashflow_event import CashflowEvent
@@ -469,12 +469,15 @@ class SpendingEngine:
 
     TRACKER_FALLBACK_TARGET = 5000.0  # no spending target in the plan
 
-    async def get_plan_tracker_target(self) -> tuple[float, list[TrackerTargetLine]]:
+    async def get_plan_tracker_target(
+        self, adjusted: bool = False,
+    ) -> tuple[float, list[TrackerTargetLine]]:
         """The plan's monthly spending, limited to what the Tracker counts.
 
-        The Tracker leaves homes out and counts health premiums, so the target is the
-        plan's budget, less any home whose cost sits inside it (in_base_burn), plus
-        health insurance until Medicare (the plan carries it on top of the budget).
+        The Tracker leaves homes out, so the target is the plan's budget less any home
+        whose cost sits inside it (in_base_burn). Raw also counts health premiums, so
+        its target adds health insurance until Medicare (the plan carries it on top of
+        the budget); Adjusted leaves both the premiums and that line out.
         Until Dec 2026 the page measured every month against a fixed $5,000.
         """
         from app.engines.fire_projections import FireProjectionsEngine
@@ -492,7 +495,7 @@ class SpendingEngine:
             if cost:
                 name = str(sale.get("key", "home")).replace("_", " ").title()
                 lines.append(TrackerTargetLine(label=f"{name}, tracked under Properties", amount=-cost))
-        if config.healthcare_monthly_cost and (
+        if not adjusted and config.healthcare_monthly_cost and (
             not config.date_of_birth
             or fire._compute_age(config, date.today()) < (config.medicare_start_age or 65)
         ):
@@ -515,6 +518,44 @@ class SpendingEngine:
             # Tracker. Runway/FIRE burn (which don't use this filter) still count them.
             Transaction.property_id.is_(None),
         )
+
+    @staticmethod
+    def _is_health_insurance():
+        """Health premiums by category. "Insurance" alone is also car, boat and life."""
+        return or_(
+            CategoryMapping.raw_category.ilike("%health insurance%"),
+            and_(CategoryMapping.parent_category == "Health & Wellness",
+                 CategoryMapping.normalized_category == "Insurance"),
+        )
+
+    async def _get_adjusted_exclusions(self) -> tuple[set, list[PlannedExclusion]]:
+        """Everything the Adjusted view leaves out, over the whole tracker window:
+        payments that paid a planned event, and health insurance premiums (a fixed bill
+        the plan carries on its own line). Newest first."""
+        ids, exclusions = await self._get_planned_exclusions()
+        rows = (await self.db.execute(
+            select(Transaction.id, Transaction.date, Transaction.amount, Transaction.merchant)
+            .join(CategoryMapping, Transaction.category == CategoryMapping.raw_category)
+            .where(
+                self._tracker_base_query(),
+                self._is_health_insurance(),
+                Transaction.date >= self.TRACKER_START.replace(day=1),
+                Transaction.date <= date.today(),
+            )
+        )).all()
+        for r in rows:
+            amount = _cents_to_dollars(-int(r.amount))
+            exclusions.append(PlannedExclusion(
+                kind="health_insurance",
+                event_name="Health insurance",
+                event_amount=amount,
+                matched_transaction_id=str(r.id),
+                matched_amount=amount,
+                matched_merchant=r.merchant,
+                matched_date=r.date.isoformat(),
+            ))
+        exclusions.sort(key=lambda x: x.matched_date, reverse=True)
+        return ids | {r.id for r in rows}, exclusions
 
     async def _get_planned_exclusions(self) -> tuple[set, list[PlannedExclusion]]:
         """Transactions that paid a planned expense event, over the WHOLE tracker window.
@@ -553,6 +594,7 @@ class SpendingEngine:
             .join(CategoryMapping, Transaction.category == CategoryMapping.raw_category)
             .where(
                 self._tracker_base_query(),
+                not_(self._is_health_insurance()),  # left out on its own account
                 Transaction.date >= window_start,
                 Transaction.date <= today,
                 Transaction.amount < 0,
@@ -581,23 +623,24 @@ class SpendingEngine:
     ) -> TrackerSummaryResponse:
         """Running spending tracker summary: current month, pace, history.
 
+        exclude_planned = the page's Adjusted view (_get_adjusted_exclusions). What it
+        leaves out is returned either way, so Raw can say what Adjusted would drop.
         monthly_target None = the plan's own figure (get_plan_tracker_target)."""
         target_lines: list[TrackerTargetLine] = []
         if monthly_target is None:
-            monthly_target, target_lines = await self.get_plan_tracker_target()
+            monthly_target, target_lines = await self.get_plan_tracker_target(adjusted=exclude_planned)
         today = date.today()
         current_month_start = today.replace(day=1)
         days_in_month = calendar.monthrange(today.year, today.month)[1]
         days_elapsed = today.day
         days_remaining = days_in_month - days_elapsed
 
-        # --- Planned exclusions (if toggled) ---
+        # --- What Adjusted leaves out ---
         # Use first of TRACKER_START month so exclusions cover the full month
         # range visible in the monthly history (e.g. Mar 1 for a Mar 24 start)
-        exclude_ids: set = set()
-        exclusions: list[PlannedExclusion] = []
-        if exclude_planned:
-            exclude_ids, exclusions = await self._get_planned_exclusions()
+        exclude_ids, exclusions = await self._get_adjusted_exclusions()
+        if not exclude_planned:
+            exclude_ids = set()
 
         def _excl_filter():
             """Transaction ID exclusion filter."""
@@ -673,6 +716,7 @@ class SpendingEngine:
                 self._tracker_base_query(),
                 Transaction.date >= pre_start,
                 Transaction.date <= pre_end,
+                not_(self._is_health_insurance()) if exclude_planned else True,
             )
         )
         pre_result = await self.db.execute(pre_q)
@@ -764,7 +808,7 @@ class SpendingEngine:
             categories=categories,
             months=months,
             exclude_planned=exclude_planned,
-            planned_exclusions=exclusions if exclude_planned else [],
+            planned_exclusions=exclusions,
         )
 
     async def get_tracker_daily(
@@ -775,7 +819,7 @@ class SpendingEngine:
     ) -> TrackerDailyResponse:
         """Daily cumulative spending for the accumulation chart."""
         if monthly_target is None:
-            monthly_target, _ = await self.get_plan_tracker_target()
+            monthly_target, _ = await self.get_plan_tracker_target(adjusted=exclude_planned)
         today = date.today()
 
         if month:
@@ -793,7 +837,7 @@ class SpendingEngine:
         # Planned exclusions
         exclude_ids: set = set()
         if exclude_planned:
-            exclude_ids, _ = await self._get_planned_exclusions()
+            exclude_ids, _ = await self._get_adjusted_exclusions()
 
         excl_filter = Transaction.id.notin_(exclude_ids) if exclude_ids else True
 
@@ -863,7 +907,7 @@ class SpendingEngine:
 
         exclude_ids: set = set()
         if exclude_planned:
-            exclude_ids, _ = await self._get_planned_exclusions()
+            exclude_ids, _ = await self._get_adjusted_exclusions()
 
         filters = [
             self._tracker_base_query(),
@@ -931,7 +975,7 @@ class SpendingEngine:
         # Planned exclusions
         exclude_ids: set = set()
         if exclude_planned:
-            exclude_ids, _ = await self._get_planned_exclusions()
+            exclude_ids, _ = await self._get_adjusted_exclusions()
 
         base = self._tracker_base_query()
         filters = [base, Transaction.date >= start, Transaction.date <= end]
