@@ -185,7 +185,7 @@ class MonteCarloEngine:
         (return, inflation) pairs per year — sequence-of-returns risk plus
         inflation risk, in real terms.
         """
-        from app.engines.fire_projections import FireProjectionsEngine
+        from app.engines.fire_projections import FireProjectionsEngine, plan_property_lines
         from app.engines.net_worth import NetWorthEngine
 
         fire_engine = FireProjectionsEngine(self.db)
@@ -266,6 +266,28 @@ class MonteCarloEngine:
                 )
             income_by_year.append(year_cents / 100)
 
+        # The plan's homes and health insurance, by the pool engine's own rules: a home
+        # carried on top of the budget costs until it sells, then rent; insurance until
+        # Medicare, once retired (before that it is taken to be inside spending, as in
+        # project_lifetime). Until Dec 2026 every run spent the bare budget, so the
+        # success rate described a cheaper life than the plan's.
+        ca = config.custom_assumptions or {}
+        property_sales = [x for x in (ca.get("property_sales") or []) if isinstance(x, dict)]
+        occupancy = ca.get("rental_occupancy_rate", 1.0)
+        health_monthly = (config.healthcare_monthly_cost or 0) / 100
+        medicare_age = config.medicare_start_age or 65
+        age_today = fire_engine._compute_age(config, today) if config.date_of_birth else None
+        property_spend_by_year = [0.0] * total_years
+        health_by_year = [0.0] * total_years
+        for yr in range(total_years):
+            for month_idx in range(yr * 12, yr * 12 + 12):
+                spend, income = plan_property_lines(property_sales, month_idx, today, occupancy)
+                property_spend_by_year[yr] += spend
+                income_by_year[yr] += income
+                if (health_monthly and age_today is not None and yr >= years_to_retirement
+                        and age_today + month_idx / 12 < medicare_age):
+                    health_by_year[yr] += health_monthly
+
         # Cashflow events: same schedule the projection engines use, net
         # signed dollars per year (probability-weighted, flat real).
         cf_by_month, _ = build_cashflow_schedule(
@@ -297,9 +319,10 @@ class MonteCarloEngine:
                 is_retired = yr >= years_to_retirement
 
                 # Spending: constant purchasing power + retirement phase step-down
-                yr_spending = annual_spending
+                yr_spending = annual_spending + property_spend_by_year[yr]
                 if is_retired:
                     yr_spending *= _spending_multiplier(age)
+                yr_spending += health_by_year[yr]  # not phased, like the pool engine
 
                 # Income: flat real, from the shared per-year precompute
                 yr_income = income_by_year[yr]
@@ -373,6 +396,11 @@ class MonteCarloEngine:
                     else f"normal, mean {mu_i:.2%}, sigma {sigma_i:.2%}, corr {rho:+.2f} with returns"
                 ),
                 "real_return": "(1+r_nom)/(1+inflation) - 1 per year",
+                "spending": (
+                    f"budget ${annual_spending / 12:,.0f} a month, plus the plan's homes and "
+                    f"health insurance: ${(annual_spending + property_spend_by_year[0] + health_by_year[0]) / 12:,.0f} "
+                    "a month in year 1"
+                ),
                 "cashflow_events": (
                     f"{len(cashflow_events)} planned/confirmed events applied "
                     "(probability-weighted; conversion events skipped — assets already in net worth)"

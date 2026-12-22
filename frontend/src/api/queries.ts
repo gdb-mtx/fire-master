@@ -161,23 +161,24 @@ export function useSpendingHeatmap(months: number = 12, topN: number = 15) {
 }
 
 // Spending Tracker
-export function useTrackerSummary(monthlyTarget: number = 5000, excludePlanned: boolean = false) {
+// (the backend sets the monthly target from the plan)
+export function useTrackerSummary(excludePlanned: boolean = false) {
   return useQuery({
-    queryKey: ["spending", "tracker", monthlyTarget, excludePlanned],
+    queryKey: ["spending", "tracker", excludePlanned],
     queryFn: () =>
       fetchJSON<TrackerSummary>(
-        `${BASE}/spending/tracker?monthly_target=${monthlyTarget}&exclude_planned=${excludePlanned}`,
+        `${BASE}/spending/tracker?exclude_planned=${excludePlanned}`,
       ),
     staleTime: 60_000,
   });
 }
 
-export function useTrackerDaily(month?: string, monthlyTarget: number = 5000, excludePlanned: boolean = false) {
+export function useTrackerDaily(month?: string, excludePlanned: boolean = false) {
   return useQuery({
-    queryKey: ["spending", "tracker-daily", month, monthlyTarget, excludePlanned],
+    queryKey: ["spending", "tracker-daily", month, excludePlanned],
     queryFn: () =>
       fetchJSON<TrackerDailyData>(
-        `${BASE}/spending/tracker/daily?monthly_target=${monthlyTarget}&exclude_planned=${excludePlanned}${month ? `&month=${month}` : ""}`,
+        `${BASE}/spending/tracker/daily?exclude_planned=${excludePlanned}${month ? `&month=${month}` : ""}`,
       ),
     staleTime: 60_000,
   });

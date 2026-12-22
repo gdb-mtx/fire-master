@@ -80,7 +80,7 @@ async def get_spending_heatmap(
 
 @router.get("/tracker", response_model=TrackerSummaryResponse)
 async def get_tracker_summary(
-    monthly_target: float = Query(5000.0, ge=100, le=50000),
+    monthly_target: float | None = Query(None, ge=100, le=50000, description="Default: from the plan"),
     exclude_planned: bool = Query(False),
     _user: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -94,7 +94,7 @@ async def get_tracker_summary(
 @router.get("/tracker/daily", response_model=TrackerDailyResponse)
 async def get_tracker_daily(
     month: str | None = Query(None, pattern=r"^\d{4}-\d{2}$"),
-    monthly_target: float = Query(5000.0, ge=100, le=50000),
+    monthly_target: float | None = Query(None, ge=100, le=50000, description="Default: from the plan"),
     exclude_planned: bool = Query(False),
     _user: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),

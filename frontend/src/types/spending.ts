@@ -97,6 +97,8 @@ export interface TrackerSummary {
   current_month: string;
   start_date: string;
   monthly_target: number;
+  /** How the target follows from the plan; empty when the plan has no budget. */
+  target_lines: { label: string; amount: number }[];
 
   spent_so_far: number;
   days_elapsed: number;

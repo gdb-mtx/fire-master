@@ -34,6 +34,7 @@ from app.schemas.spending import (
     TrackerDailyResponse,
     TrackerMonthSummary,
     TrackerSummaryResponse,
+    TrackerTargetLine,
     TrackerTransaction,
     TrackerTransactionsResponse,
     TrendPoint,
@@ -466,6 +467,42 @@ class SpendingEngine:
     # Categories on cashflow events that are already excluded by parent filter
     TRACKER_EXCLUDED_EVENT_CATEGORIES = {"Housing", "Taxes", "Transfers"}
 
+    TRACKER_FALLBACK_TARGET = 5000.0  # no spending target in the plan
+
+    async def get_plan_tracker_target(self) -> tuple[float, list[TrackerTargetLine]]:
+        """The plan's monthly spending, limited to what the Tracker counts.
+
+        The Tracker leaves homes out and counts health premiums, so the target is the
+        plan's budget, less any home whose cost sits inside it (in_base_burn), plus
+        health insurance until Medicare (the plan carries it on top of the budget).
+        Until Dec 2026 the page measured every month against a fixed $5,000.
+        """
+        from app.engines.fire_projections import FireProjectionsEngine
+
+        fire = FireProjectionsEngine(self.db)
+        config = await fire.get_effective_config()
+        if not config.target_annual_spending:
+            return self.TRACKER_FALLBACK_TARGET, []
+        lines = [TrackerTargetLine(
+            label="Monthly budget in the plan", amount=config.target_annual_spending / 12 / 100)]
+        for sale in (config.custom_assumptions or {}).get("property_sales") or []:
+            if not isinstance(sale, dict) or not sale.get("in_base_burn", True):
+                continue
+            cost = float(sale.get("monthly_cost") or 0)
+            if cost:
+                name = str(sale.get("key", "home")).replace("_", " ").title()
+                lines.append(TrackerTargetLine(label=f"{name}, tracked under Properties", amount=-cost))
+        if config.healthcare_monthly_cost and (
+            not config.date_of_birth
+            or fire._compute_age(config, date.today()) < (config.medicare_start_age or 65)
+        ):
+            lines.append(TrackerTargetLine(
+                label="Health insurance", amount=config.healthcare_monthly_cost / 100))
+        target = sum(line.amount for line in lines)
+        if target <= 0:
+            return self.TRACKER_FALLBACK_TARGET, []
+        return round(target, 2), lines
+
     def _tracker_base_query(self):
         """Base filter: non-RE, non-tax, non-transfer expenses since tracker start."""
         return and_(
@@ -539,10 +576,15 @@ class SpendingEngine:
 
     async def get_tracker_summary(
         self,
-        monthly_target: float = 5000.0,
+        monthly_target: float | None = None,
         exclude_planned: bool = False,
     ) -> TrackerSummaryResponse:
-        """Running spending tracker summary: current month, pace, history."""
+        """Running spending tracker summary: current month, pace, history.
+
+        monthly_target None = the plan's own figure (get_plan_tracker_target)."""
+        target_lines: list[TrackerTargetLine] = []
+        if monthly_target is None:
+            monthly_target, target_lines = await self.get_plan_tracker_target()
         today = date.today()
         current_month_start = today.replace(day=1)
         days_in_month = calendar.monthrange(today.year, today.month)[1]
@@ -707,6 +749,7 @@ class SpendingEngine:
             current_month=today.strftime("%Y-%m"),
             start_date=self.TRACKER_START.isoformat(),
             monthly_target=monthly_target,
+            target_lines=target_lines,
             spent_so_far=round(spent_so_far, 2),
             days_elapsed=days_elapsed,
             days_remaining=days_remaining,
@@ -727,10 +770,12 @@ class SpendingEngine:
     async def get_tracker_daily(
         self,
         month: str | None = None,
-        monthly_target: float = 5000.0,
+        monthly_target: float | None = None,
         exclude_planned: bool = False,
     ) -> TrackerDailyResponse:
         """Daily cumulative spending for the accumulation chart."""
+        if monthly_target is None:
+            monthly_target, _ = await self.get_plan_tracker_target()
         today = date.today()
 
         if month:

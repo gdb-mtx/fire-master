@@ -148,8 +148,13 @@ def amortized_payoff(s: dict, sale_m: int) -> float:
 def property_sale_net_proceeds(s: dict, sale_m: int, re_appreciation_rate: float) -> float:
     """Net cash from a property_sales entry sold `sale_m` months from now: value
     appreciated (real) to the sale month, less agent fees, capital-gains tax
-    (federal + state, over basis and any §121 exclusion) and the mortgage payoff.
-    ONE formula for every consumer — the pool engine and the Runway page."""
+    (federal + state, over basis and any §121 exclusion), the tax on depreciation
+    already taken, and the mortgage payoff.
+    ONE formula for every consumer — the pool engine and the Runway page.
+
+    `recapture_tax` is a dollar amount the owner enters, not a formula: what is due
+    depends on how the price splits between building and furnishings and on losses
+    carried forward, which only the tax records know. Unset = none."""
     appr = s.get("appreciation_rate")
     appr = re_appreciation_rate if appr is None else appr
     value_at_sale = float(s.get("value", 0)) * (1 + appr) ** (sale_m / 12)
@@ -157,7 +162,28 @@ def property_sale_net_proceeds(s: dict, sale_m: int, re_appreciation_rate: float
     gain = max(0.0, gross_after_fees - float(s.get("cost_basis", 0))
                - float(s.get("section_121_exclusion", 0)))
     cap_gains_tax = gain * (s.get("ltcg_rate", 0) + s.get("state_tax_rate", 0))
-    return max(0.0, gross_after_fees - cap_gains_tax - amortized_payoff(s, sale_m))
+    recapture_tax = max(0.0, float(s.get("recapture_tax") or 0))
+    return max(0.0, gross_after_fees - cap_gains_tax - recapture_tax - amortized_payoff(s, sale_m))
+
+
+def live_pool_balance(cfg: dict, accounts) -> float | None:
+    """Dollars held today in the accounts a retirement block points at, or None
+    when the block's typed balance stands.
+
+    Opt-in: `balance_from_roles` (a list of fire_role values) on `sepp`, `rrsp` or
+    `roth_pool`. Typed balances go stale against the market; this reads the same
+    synced accounts net worth does. No matching account also answers None: a
+    renamed role must not quietly empty a retirement pool.
+    """
+    roles = {str(r).lower().strip() for r in (cfg.get("balance_from_roles") or [])}
+    if not roles:
+        return None
+    matched = [a for a in accounts if (a.fire_role or "").lower().strip() in roles]
+    if not matched:
+        logger.warning("balance_from_roles %s matched no account; the typed balance is used", sorted(roles))
+        return None
+    cents = sum(a.current_balance if a.is_asset else -a.current_balance for a in matched)
+    return max(0.0, _cents_to_dollars(cents))
 
 
 def plan_property_lines(
@@ -340,6 +366,27 @@ def build_projection_assumptions(config: FireConfig, facts: dict) -> list[Projec
     if facts["has_iras"]:
         add("ira_growth", "IRA growth", "After inflation, for every IRA.",
             f"{_fmt_pct(facts['ira_rate'])} a year", is_default="ira_growth_rate" not in sepp)
+    if facts["has_rrsp"]:
+        rate = facts["rrsp_rate"]
+        add("rrsp_growth", "RRIF growth",
+            "After inflation, on what is still inside." if rate
+            else "The balance only falls as it pays out. Set rrsp.return_rate to grow it.",
+            f"{_fmt_pct(rate)} a year" if rate else "none",
+            is_default=(ca.get("rrsp") or {}).get("return_rate") is None)
+    if facts["has_iras"] or facts["has_rrsp"] or facts["has_roth"]:
+        live = [f"{name} {_fmt_usd(v)}" for name, v in (
+            ("IRAs", facts["live_iras"]), ("RRIF", facts["live_rrsp"]), ("Roth", facts["live_roth"]),
+        ) if v is not None]
+        if live:
+            add("retirement_balances", "Retirement balances",
+                f"Read from your accounts today: {', '.join(live)}."
+                + (" The RRIF figure is after the tax withheld on the way out."
+                   if facts["live_rrsp"] is not None else ""),
+                "from your accounts")
+        else:
+            add("retirement_balances", "Retirement balances",
+                "Typed into the plan. They don't follow your accounts, so they go stale as markets move.",
+                "typed in", is_default=True)
     add("cash_growth", "Cash growth",
         f"Until {_fmt_month(facts['cash_cutover'])}, then {_fmt_pct(facts['cash_rate_late'])}. "
         f"Cash above {facts['cash_reserve_months']:g} months of spending earns "
@@ -965,6 +1012,13 @@ class FireProjectionsEngine:
         net_worth = current_nw_cents
         monthly_spending_base = (annual_spending_cents + spending_adj_cents) / 12
 
+        # The plan's homes, by the pool engine's own rules (plan_property_lines): a home
+        # carried on top of the budget costs until it sells, then rent. Until Dec 2026
+        # this projection ran on the bare budget.
+        ca = config.custom_assumptions or {}
+        property_sales = [x for x in (ca.get("property_sales") or []) if isinstance(x, dict)]
+        occupancy = ca.get("rental_occupancy_rate", 1.0)
+
         # Apply one-time events
         if overrides and overrides.one_time_windfall:
             net_worth += overrides.one_time_windfall
@@ -986,7 +1040,8 @@ class FireProjectionsEngine:
 
             # Monthly spending: flat real (constant purchasing power) with
             # the retirement phase step-down
-            monthly_spending = monthly_spending_base
+            prop_spend, prop_income = plan_property_lines(property_sales, month_idx, today, occupancy)
+            monthly_spending = monthly_spending_base + prop_spend * 100
             if is_retired:
                 monthly_spending *= _spending_multiplier(age)
 
@@ -1033,6 +1088,8 @@ class FireProjectionsEngine:
                     ) + income_adj_cents / 12
                 else:
                     monthly_income = (annual_income_cents + income_adj_cents) / 12
+            if use_sources:  # a sold rental's source has no end date of its own
+                monthly_income += prop_income * 100
 
             # Cashflow events (dollars, signed, probability-weighted) → cents.
             # Income events add to income, expense events to spending, so the
@@ -1357,11 +1414,23 @@ class FireProjectionsEngine:
         dob = config.date_of_birth
         current_age = self._compute_age(config, today)
 
+        # Accounts: live retirement balances (opt-in) and the real-estate split below.
+        result = await self.db.execute(
+            select(Account).where(Account.include_in_net_worth == True)
+        )
+        nw_accounts = result.scalars().all()
+
         # SEPP / IRA-split assumptions from custom_assumptions (inactive unless configured)
         # ALL RATES ARE REAL (after inflation) — see projection config block below.
         sepp_cfg = (config.custom_assumptions or {}).get("sepp", {})
         ira_a_start = sepp_cfg.get("ira_a_balance", 0)
         ira_b_start = sepp_cfg.get("ira_b_balance", 0)
+        # Opt-in: the IRA total follows the live accounts. IRA-A keeps its typed size
+        # (a 72(t) series is computed on a chosen amount); IRA-B is everything else.
+        live_iras = live_pool_balance(sepp_cfg, nw_accounts)
+        if live_iras is not None:
+            ira_a_start = min(float(ira_a_start or 0), live_iras)
+            ira_b_start = live_iras - ira_a_start
         sepp_monthly = sepp_cfg.get("sepp_monthly", 0)
         sepp_start_month = resolve_month_offset(sepp_cfg, "start_date", "sepp_start_month", today)
         ira_growth_rate = sepp_cfg.get("ira_growth_rate", 0.06)  # 6% real — investment return assumption (distinct from SEPP's 5% IRS amortization rate)
@@ -1387,6 +1456,14 @@ class FireProjectionsEngine:
         rrsp_monthly_net = rrsp_cfg.get("monthly_net", 0)  # net monthly draw after withholding
         rrsp_start_month = resolve_month_offset(rrsp_cfg, "start_date", "start_month", today)  # when draws begin
         rrsp_total_available = rrsp_cfg.get("total_available", 0)  # total net amount available
+        # Opt-in: the balance follows the live account, less the tax withheld on the
+        # way out (total_available is a NET figure, and so is monthly_net).
+        live_rrsp = live_pool_balance(rrsp_cfg, nw_accounts)
+        if live_rrsp is not None:
+            rrsp_total_available = live_rrsp * (1 - float(rrsp_cfg.get("withholding_rate") or 0))
+        # Opt-in: real annual growth on what is still inside. Unset = none: until
+        # Dec 2026 the balance could only fall, even in the years before the first draw.
+        rrsp_rate_m = float(rrsp_cfg.get("return_rate") or 0) / 12
 
         # LEGACY ("sauvie_sale") — superseded by property_sales; retained for author
         # back-compat; do not use in new configs. Income-property sale whose proceeds
@@ -1540,7 +1617,9 @@ class FireProjectionsEngine:
         # not, and the engine cannot tell them apart — the user decides what balance
         # to expose here. No RMDs (owner Roth IRAs have none).
         roth_cfg = (config.custom_assumptions or {}).get("roth_pool", {}) or {}
-        roth = float(roth_cfg.get("starting_balance", 0) or 0)
+        live_roth = live_pool_balance(roth_cfg, nw_accounts)
+        roth = float(roth_cfg.get("starting_balance", 0) or 0) if live_roth is None else live_roth
+        roth_start = roth
         _roth_rate = roth_cfg.get("return_rate")
         roth_rate_m = (ira_growth_rate if _roth_rate is None else float(_roth_rate)) / 12  # real annual → monthly
         sales_by_month: dict[int, list[dict]] = {}
@@ -1564,13 +1643,10 @@ class FireProjectionsEngine:
         # sell_candidate + sell_with_property = secondary property (sold via cashflow event)
         # primary_residence + primary_mortgage = primary property
         # income_producing = income property
-        result = await self.db.execute(
-            select(Account).where(Account.include_in_net_worth == True)
-        )
         re_secondary = 0
         re_primary = 0
         re_income_prop = 0
-        for acct in result.scalars().all():
+        for acct in nw_accounts:
             bal = acct.current_balance if acct.is_asset else -acct.current_balance
             role = (acct.fire_role or "").lower().strip()
             if role in ("sell_candidate", "sell_with_property"):
@@ -1704,6 +1780,8 @@ class FireProjectionsEngine:
 
             # RRSP/RRIF drawdown — tracked as visible pool, not lumped into income
             rrsp_draw = 0.0
+            if rrsp_rate_m and rrsp_remaining > 0:
+                rrsp_remaining *= (1 + rrsp_rate_m)
             if m >= rrsp_start_month and rrsp_remaining > 0:
                 rrsp_draw = min(rrsp_monthly_net, rrsp_remaining)
                 rrsp_remaining -= rrsp_draw
@@ -2316,7 +2394,12 @@ class FireProjectionsEngine:
             "has_iras": has_iras,
             "has_ira_a": bool(ira_a_start),
             "has_ira_b": bool(ira_b_start),
-            "has_roth": bool(roth_cfg.get("starting_balance")),
+            "has_roth": roth_start > 0,
+            "live_iras": live_iras,
+            "live_rrsp": rrsp_total_available if live_rrsp is not None else None,
+            "live_roth": live_roth,
+            "has_rrsp": bool(rrsp_monthly_net and rrsp_total_available),
+            "rrsp_rate": rrsp_rate_m * 12,
             "enforce_rmd": enforce_rmd,
             "rmd_age": rmd_start_age,
             "has_brokerage": bool(taxable_cfg.get("starting_balance")) or any(p.taxable > 0 for p in points),

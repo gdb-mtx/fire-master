@@ -237,7 +237,7 @@ The original engine hardcoded three property sales as bespoke code paths. They'r
 
 Each sale entry models:
 - **When** — `sale_date: "YYYY-MM"` pins the sale to a calendar month (preferred). An entry with NO date (neither `sale_date` nor `sale_month`) is a **held** property: it never sells, its carrying cost keeps applying (added on top of the budget while `in_base_burn: false`), its rental income keeps flowing, its equity stays in net worth — how a base plan says "keep everything". The legacy `sale_month` is an offset from *today*, so it slides a month later every month the plan isn't edited; it is honored only when `sale_date` is absent. The same pair exists for the bridge draws: `sepp.start_date` / `sepp.sepp_start_month` and `rrsp.start_date` / `rrsp.start_month`. A pinned month already past resolves to now (`resolve_month_offset`) — so once a sale has actually happened, mark the entry **`closed: true`**: it counts as sold from month 0 with zero proceeds (they are already in the account balances), its carrying cost/rent/income deltas apply from now, and its `suppress_cashflow_match` still drops the hand-made event. Left un-closed, a past `sale_date` lands the proceeds again every month in both the Runway and the pool engine; deleted, the carrying cost returns. Offsets are never stored: the API pins any it receives on write, and migration c3d4e5f6a7b8 pinned the ones already stored (same for `projection.cash_savings_cutover_*` and `debt_paydown.car_loan_payoff_*`).
-- **Dynamic proceeds** — appreciated `value` (real appreciation to the sale month) minus `agent_fee_pct`, minus capital-gains tax (`ltcg_rate` + `state_tax_rate` on the gain over `cost_basis`, less any `section_121_exclusion`), minus the mortgage payoff (static `mortgage_balance_at_sale`, or amortized from `current_mortgage_balance` + `mortgage_rate` + `mortgage_pi`).
+- **Dynamic proceeds** — appreciated `value` (real appreciation to the sale month) minus `agent_fee_pct`, minus capital-gains tax (`ltcg_rate` + `state_tax_rate` on the gain over `cost_basis`, less any `section_121_exclusion`), minus the mortgage payoff (static `mortgage_balance_at_sale`, or amortized from `current_mortgage_balance` + `mortgage_rate` + `mortgage_pi`), minus `recapture_tax` (dollars, unset = none): the tax on depreciation already taken, which only the tax records can give.
 - **Burn/income deltas** — a carrying cost already inside `target_annual_spending` is removed at sale; a cost that was never in the budget (a property the budget assumed already sold) sets `in_base_burn=False` so it's *added* while held and removed at sale. Rental income flows from the DB income source (which has no sale-aware end date), so `monthly_income` *cancels* it at sale (×`rental_occupancy_rate` when `occupancy_adjusted`) rather than adding it while held. `suppress_cashflow_match` drops a planned cashflow event the sale replaces (e.g. a manual "… Sale Proceeds" event) to avoid double-counting.
 - **Proceeds routing** — `proceeds_to: "taxable"` sends net proceeds into a new **taxable brokerage pool** (`custom_assumptions.taxable_pool` = `{starting_balance, return_rate}`, real rate); `"cash"` keeps the legacy behavior. Keep the taxable `return_rate` ≤ the IRA's 6% real rate: a taxable account holding the same index nets *less* than the tax-deferred IRA after dividend/turnover tax, so it must not out-earn it.
 
@@ -278,7 +278,19 @@ Two non-obvious consequences (both empirically verified):
   retirement roles themselves cannot double-count.
 - **Maintenance habit:** after a big market move or before a real decision, diff live IRA
   balances against the config's SEPP block — the scenario comparisons run on the config side.
-  (Auto-syncing config pools from enriched balances is a candidate future engine item.)
+  Or let the pools follow the accounts (opt-in, below).
+
+### Balances from the accounts (opt-in, Dec 2026)
+
+`balance_from_roles: [fire_role, ...]` on `sepp`, `rrsp` or `roth_pool` starts that pool from the
+synced accounts holding those roles instead of the typed figure (`live_pool_balance`). On `sepp` it
+sets the IRA **total**: IRA-A keeps its typed size, since a 72(t) series is computed on a chosen
+amount, and IRA-B is the rest. On `rrsp`, `withholding_rate` turns the account's gross balance into
+the net figure the engine works in. No matching account = the typed balance stands, with a warning
+in the log. The Retirement page's assumption list says which one is in use.
+
+`rrsp.return_rate` is the REAL yearly growth on what is still inside the RRSP/RRIF. Unset = none,
+which understates it for as long as the draws are put off.
 
 ## Known Inconsistency: Dual Cash Runway Calculations
 

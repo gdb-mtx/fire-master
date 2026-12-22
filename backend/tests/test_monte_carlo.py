@@ -85,6 +85,8 @@ class TestDeterminism:
         for yr in range(TOTAL_YEARS):
             # Retired from year 0 (retirement date is mid-2026, same year)
             yr_spending = annual_spending * _spending_multiplier(start_age + yr)
+            # $600 a month of health insurance until Medicare, on top of spending
+            yr_spending += sum(600.0 for m in range(12) if start_age + yr + m / 12 < 65)
             yr_income = 55_800.0 if yr >= SS_START_YEAR else 0.0  # SS flat real
             nw = nw * (1 + r_real) + yr_income - yr_spending
             if nw < 0:

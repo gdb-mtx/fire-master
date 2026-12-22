@@ -29,6 +29,39 @@ docker compose exec backend uv run python ../scripts/upgrade_check.py
 
 ---
 
+## December 2026 — the same bills on every page
+
+**In short:** two projections and the Tracker measured you against less than your plan spends.
+
+- **Timeline and Monte Carlo** (Retirement top strip, Tax Planning): they now pay for each home
+  as your plan treats it, and Monte Carlo also pays health insurance until Medicare. Both ran on
+  the bare budget. A plan with neither reads as before.
+- **Tracker:** the monthly target comes from your plan: your budget, less homes inside it
+  (the Tracker leaves homes out), plus health insurance. It was a fixed $5,000. The "i" next to
+  it shows the sum. With no budget in Settings it stays $5,000.
+
+No migration. **Expect a lower Monte Carlo success rate** if you carry a home on top of your
+budget or pay for health insurance: the old one described a cheaper life.
+
+### New, off until you set them
+
+In the base plan's `custom_assumptions`. Scenarios inherit the first two; a scenario with its own
+`property_sales` list replaces the base list whole, so `recapture_tax` goes in each list:
+
+- **`balance_from_roles`** on `sepp`, `rrsp`, `roth_pool`: start from the live accounts with those
+  `fire_role`s, not a typed balance. `rrsp.withholding_rate` takes the tax off on the way in.
+- **`rrsp.return_rate`:** real yearly growth inside the RRSP/RRIF. Unset, it never grows.
+- **`property_sales[].recapture_tax`:** dollars of tax on depreciation, taken off the proceeds.
+
+### For agents: API changes
+
+- `GET /api/spending/tracker` and `/tracker/daily`: `monthly_target` is optional; left out, it
+  comes from the plan. The summary gains `target_lines`.
+- `GET /api/tax/monte-carlo` `assumptions.spending`; `wealth-projection` `assumptions` gains
+  `retirement_balances` and `rrsp_growth`.
+
+---
+
 ## December 2026 — after a home sale closes
 
 **In short:** two pages kept charging you for a home you had already sold, and the FIRE

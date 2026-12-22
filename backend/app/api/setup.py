@@ -103,7 +103,8 @@ def compute_setup_status(
         steps = [
             "Setup looks complete — normal operation.",
             "Standing check: diff live IRA balances against custom_assumptions.sepp — scenario "
-            "projections run on config-side balances, which go stale against the market.",
+            "projections run on config-side balances, which go stale against the market. "
+            "Opt-in fix: balance_from_roles on sepp / rrsp / roth_pool reads the live accounts.",
         ]
     if unknown:
         steps.append(

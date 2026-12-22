@@ -24,9 +24,8 @@ import {
 import { formatCurrency as fmt, fmtCompact } from "../utils/formatting";
 import { CHART_COLORS, TOOLTIP_STYLE } from "../utils/theme";
 import { parseLocalDate } from "../utils/dates";
+import InfoTip from "../components/InfoTip";
 import type { PlannedExclusion } from "../types/spending";
-
-const MONTHLY_TARGET = 5000;
 
 function statusColor(status: string): string {
   if (status === "under_pace") return "var(--green)";
@@ -82,8 +81,8 @@ export default function SpendingTrackerPage() {
   const [selectedMonth, setSelectedMonth] = useState<string | undefined>();
   const [excludePlanned, setExcludePlanned] = useState(false);
 
-  const { data: tracker, isLoading } = useTrackerSummary(MONTHLY_TARGET, excludePlanned);
-  const { data: daily } = useTrackerDaily(selectedMonth, MONTHLY_TARGET, excludePlanned);
+  const { data: tracker, isLoading } = useTrackerSummary(excludePlanned);
+  const { data: daily } = useTrackerDaily(selectedMonth, excludePlanned);
   const { data: txData } = useTrackerTransactions(
     categoryFilter,
     selectedMonth,
@@ -189,6 +188,17 @@ export default function SpendingTrackerPage() {
                 <span className="text-lg text-[var(--text-secondary)]">
                   of {fmt(tracker.monthly_target)}
                 </span>
+                {tracker.target_lines.length > 0 && (
+                  <InfoTip label="Monthly target">
+                    <p>What the plan spends in a month on the things this page counts.</p>
+                    {tracker.target_lines.map((l) => (
+                      <div key={l.label} className="flex justify-between gap-4 mt-1">
+                        <span>{l.label}</span>
+                        <span className="font-mono">{l.amount < 0 ? `−${fmt(-l.amount)}` : fmt(l.amount)}</span>
+                      </div>
+                    ))}
+                  </InfoTip>
+                )}
               </div>
               <p className="text-sm mt-2" style={{ color: statusColor(tracker.status) }}>
                 {statusLabel(tracker.status)} &middot; {tracker.days_remaining}{" "}
@@ -405,13 +415,14 @@ export default function SpendingTrackerPage() {
                 />
                 {/* Budget line */}
                 <ReferenceLine
-                  y={MONTHLY_TARGET}
+                  y={tracker.monthly_target}
+                  ifOverflow="extendDomain"
                   stroke="var(--red)"
                   strokeDasharray="4 4"
                   strokeOpacity={0.6}
                   label={{
-                    value: `$${(MONTHLY_TARGET / 1000).toFixed(0)}K Target`,
-                    position: "right",
+                    value: `${fmtCompact(tracker.monthly_target)} Target`,
+                    position: "insideTopRight",
                     fill: "#5c5c6a",
                     fontSize: 10,
                   }}

@@ -607,6 +607,9 @@ function ActiveScenarioDetails({ scenario }: { scenario: FireScenario }) {
   const sepp = ca.sepp as Record<string, number> | undefined;
   const rrsp = ca.rrsp as Record<string, number> | undefined;
   const occ = ca.rental_occupancy_rate as number | undefined;
+  // balance_from_roles: the projection reads the live accounts, so a typed figure would mislead
+  const isLive = (block: unknown) =>
+    ((block as { balance_from_roles?: string[] } | undefined)?.balance_from_roles?.length ?? 0) > 0;
   const propertySales = (ca.property_sales as Record<string, unknown>[] | undefined) ?? [];
 
   const fmt = (v: number | boolean | undefined) => (v != null ? Number(v).toLocaleString() : "—");
@@ -697,10 +700,11 @@ function ActiveScenarioDetails({ scenario }: { scenario: FireScenario }) {
             <div className="space-y-1 text-xs">
               <Row label="SEPP monthly (IRA-A)" value={`$${fmt(sepp?.sepp_monthly ?? 0)}/mo`} />
               <Row label="IRA-A balance" value={fmtK(sepp?.ira_a_balance ?? 0)} />
-              <Row label="IRA-B balance (growth)" value={fmtK(sepp?.ira_b_balance ?? 0)} />
+              <Row label="IRA-B balance (growth)" value={isLive(sepp) ? "rest of your accounts" : fmtK(sepp?.ira_b_balance ?? 0)} />
               <Row label="IRA-B growth rate" value={`${((sepp?.ira_growth_rate ?? 0.06) as number) * 100}%`} />
               <Row label="RRIF monthly (net)" value={`$${fmt(rrsp?.monthly_net ?? 0)}/mo`} />
-              <Row label="RRIF total available" value={fmtK(rrsp?.total_available ?? 0)} />
+              <Row label="RRIF total available" value={isLive(rrsp) ? "from your account" : fmtK(rrsp?.total_available ?? 0)} />
+              <Row label="RRIF growth rate" value={rrsp?.return_rate ? `${(rrsp.return_rate * 100).toFixed(1)}%` : "none"} />
               {/* engine default for an unset draw start is month 0 (now) */}
               <Row label="SEPP starts" value={planMonth(sepp?.start_date, sepp?.sepp_start_month ?? 0).label} />
               <Row label="RRIF starts" value={planMonth(rrsp?.start_date, rrsp?.start_month ?? 0).label} />

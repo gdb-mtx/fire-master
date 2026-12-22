@@ -150,10 +150,16 @@ class PlannedExclusion(BaseModel):
     matched_date: str
 
 
+class TrackerTargetLine(BaseModel):
+    label: str
+    amount: float  # signed dollars a month
+
+
 class TrackerSummaryResponse(BaseModel):
     current_month: str
     start_date: str
     monthly_target: float
+    target_lines: list[TrackerTargetLine] = []  # how the target follows from the plan; empty = passed in
 
     # This month
     spent_so_far: float
