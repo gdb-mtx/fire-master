@@ -35,7 +35,7 @@ the GHCR images are built from it by public GitHub Actions.)
   API responses.)
 - **ALL projection outputs are REAL — today's dollars.** That covers every projection surface:
   `/api/fire/wealth-projection`, `/api/fire/lifetime` + `/timeline`, `/api/tax/monte-carlo`
-  percentiles, and the `/api/tax/withdrawal-plan` year rows (its tax brackets stay frozen at
+  percentiles, and the `tax_years` rows on the wealth projection (tax brackets stay frozen at
   today's levels — correct in real terms, since the IRS inflation-indexes them). Configured
   rates are REAL (after-inflation); flat spending = constant purchasing power; a flat Social
   Security number assumes COLA offsets inflation. Don't "add inflation" on top, ever.
@@ -222,5 +222,3 @@ Notable tax endpoints:
   yields it (the dual-IRA split). Rate is capped at max(5%, 120% of the federal mid-term AFR).
   Feed the result into `custom_assumptions.sepp` (`sepp_monthly`, `ira_a_balance`) to drive
   the wealth projection's SEPP bridge.
-- `GET /api/tax/withdrawal-plan?years=&target_bracket=&roth_conversions=` — tax-aware
-  withdrawal sequencing with golden-window bracket-fill Roth conversions.

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   useBracketAnalysis,
-  useWithdrawalPlan,
   useRothConversionPlan,
   useMonteCarlo,
   useSeppCalculator,
@@ -433,7 +432,6 @@ function BracketBar({ brackets, room }: { brackets: BracketDetail[]; room: { cur
 
 export default function TaxPlanningPage() {
   const { data: brackets, isLoading: loadingBrackets } = useBracketAnalysis();
-  const { data: withdrawal } = useWithdrawalPlan(30);
   const { data: roth } = useRothConversionPlan(0.22);
   const { data: monteCarlo, isLoading: loadingMC } = useMonteCarlo(1000);
 
@@ -484,7 +482,7 @@ export default function TaxPlanningPage() {
               Tax Planning
             </h2>
             <p className="text-sm text-[var(--text-secondary)] mt-1">
-              Withdrawal strategy & Roth conversions &middot; projections in today&rsquo;s dollars
+              Brackets, Roth conversions and Monte Carlo &middot; projections in today&rsquo;s dollars
             </p>
           </div>
           <Link
@@ -700,6 +698,10 @@ export default function TaxPlanningPage() {
                   { label: "Tax-Deferred", value: brackets.account_balances.tax_deferred, color: "var(--yellow)", accounts: brackets.account_balances.tax_deferred_accounts },
                   { label: "Tax-Free", value: brackets.account_balances.tax_free, color: "var(--green)", accounts: brackets.account_balances.tax_free_accounts },
                   { label: "Taxable", value: brackets.account_balances.taxable, color: "var(--blue)", accounts: brackets.account_balances.taxable_accounts },
+                  // Owned, but never drawn on: listed so nothing looks missing.
+                  ...((brackets.account_balances.not_drawn_accounts ?? []).length
+                    ? [{ label: "Not drawn on: homes, private holdings, vehicles, speculative", value: brackets.account_balances.not_drawn ?? 0, color: "var(--text-secondary)", accounts: brackets.account_balances.not_drawn_accounts ?? [] }]
+                    : []),
                 ].map((bucket) => (
                   <div key={bucket.label}>
                     <div className="flex items-center justify-between">
@@ -843,99 +845,24 @@ export default function TaxPlanningPage() {
           </div>
         )}
 
-        {/* Withdrawal Sequence */}
-        {withdrawal && withdrawal.years.length > 0 && (
-          <div className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-medium text-[var(--text-secondary)]">
-                Withdrawal Sequence
-                <InfoTip label="Withdrawal Sequence">
-                  A year-by-year sketch: taxable money first, then tax-deferred, then Roth, with conversions
-                  filling the bracket. It pays the plan's own bills (homes, health insurance, the step-down with
-                  age), but treats homes and private investments as money you can draw at any time, and leaves
-                  one-time money out. The Retirement page has the full plan.
-                </InfoTip>
-              </h3>
-              <div className="flex items-center gap-4">
-                <div className="text-right">
-                  <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)] block">
-                    Avg Effective Rate
-                  </span>
-                  <span className="text-sm font-mono font-bold text-[var(--text-primary)]">
-                    {fmtPct(withdrawal.average_effective_rate)}
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)] block">
-                    Total Tax
-                  </span>
-                  <span className="text-sm font-mono font-bold text-[var(--yellow)]">
-                    {fmtCompact(withdrawal.total_tax_paid)}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b border-[var(--border)]">
-                    {["Year", "Age", "Taxable", "Deferred", "Roth", "Cash", "Total Tax", "Eff. Rate", "After-Tax"].map((h) => (
-                      <th
-                        key={h}
-                        className="py-2 px-3 text-left font-medium text-[var(--text-secondary)] uppercase tracking-wider text-[10px]"
-                      >
-                        {h}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {withdrawal.years.map((yr) => (
-                    <tr
-                      key={yr.year}
-                      className="border-b border-[rgba(42,42,62,0.3)] hover:bg-[rgba(255,255,255,0.02)] transition-colors"
-                    >
-                      <td className="py-2 px-3 font-mono text-[var(--text-primary)]">{yr.year}</td>
-                      <td className="py-2 px-3 font-mono text-[var(--text-secondary)]">{yr.age}</td>
-                      <td className="py-2 px-3 font-mono" style={{ color: yr.from_taxable > 0 ? "var(--blue)" : "var(--text-secondary)" }}>
-                        {yr.from_taxable > 0 ? fmt(yr.from_taxable) : "—"}
-                      </td>
-                      <td className="py-2 px-3 font-mono" style={{ color: yr.from_deferred > 0 ? "var(--yellow)" : "var(--text-secondary)" }}>
-                        {yr.from_deferred > 0 ? fmt(yr.from_deferred) : "—"}
-                      </td>
-                      <td className="py-2 px-3 font-mono" style={{ color: yr.from_roth > 0 ? "var(--green)" : "var(--text-secondary)" }}>
-                        {yr.from_roth > 0 ? fmt(yr.from_roth) : "—"}
-                      </td>
-                      <td className="py-2 px-3 font-mono" style={{ color: yr.from_cash > 0 ? "var(--purple, #7a6aaa)" : "var(--text-secondary)" }}>
-                        {yr.from_cash > 0 ? fmt(yr.from_cash) : "—"}
-                      </td>
-                      <td className="py-2 px-3 font-mono text-[var(--red)]">
-                        {yr.total_tax > 0 ? fmt(yr.total_tax) : "—"}
-                      </td>
-                      <td className="py-2 px-3 font-mono text-[var(--text-secondary)]">
-                        {yr.effective_rate > 0 ? fmtPct(yr.effective_rate) : "—"}
-                      </td>
-                      <td className="py-2 px-3 font-mono text-[var(--text-primary)]">
-                        {yr.after_tax_income > 0 ? fmt(yr.after_tax_income) : "—"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-                <tfoot>
-                  <tr className="border-t-2 border-[var(--border)]">
-                    <td colSpan={6} className="py-2 px-3 text-[10px] uppercase tracking-wider text-[var(--text-secondary)]">
-                      {withdrawal.years.length}-Year Total
-                    </td>
-                    <td className="py-2 px-3 font-mono font-bold text-[var(--red)]">{fmtCompact(withdrawal.total_tax_paid)}</td>
-                    <td className="py-2 px-3 font-mono font-bold text-[var(--text-secondary)]">{fmtPct(withdrawal.average_effective_rate)}</td>
-                    <td className="py-2 px-3 font-mono font-bold text-[var(--text-primary)]">{fmtCompact(withdrawal.total_withdrawn - withdrawal.total_tax_paid)}</td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
-          </div>
-        )}
+        {/* Year by year: moved to the Retirement page (Dec 2026). The table that stood
+            here came from a separate calculator that never read the plan. */}
+        <div className="bg-[var(--bg-card)] border border-[var(--border)] rounded-lg p-4">
+          <h3 className="text-sm font-medium text-[var(--text-primary)]">
+            Withdrawals, tax and health cover, year by year
+          </h3>
+          <p className="text-sm text-[var(--text-secondary)] mt-1 max-w-[72ch]">
+            Each year's withdrawals, its income tax and whether the year qualifies for free health cover are on
+            the Retirement page, worked out from the plan itself. The withdrawal table that used to be here drew
+            on homes and private investments as if they were cash, so it has been removed.
+          </p>
+          <Link
+            to="/retirement"
+            className="inline-block mt-3 text-sm text-[var(--blue)] underline underline-offset-2"
+          >
+            Open the Retirement page
+          </Link>
+        </div>
       </div>
     </Layout>
   );

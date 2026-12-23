@@ -1,4 +1,4 @@
-"""Tax-Aware FIRE Engine — brackets, withdrawal sequencing, Roth conversions, ACA."""
+"""Tax-Aware FIRE Engine — brackets, accounts by tax treatment, Roth conversions, ACA."""
 
 from __future__ import annotations
 
@@ -35,6 +35,17 @@ class TaxTreatment(str, Enum):
     TAX_FREE = "tax_free"                # Roth IRA, Roth 401k, HSA (medical)
     TAXABLE = "taxable"                  # Brokerage, crypto
     ALREADY_TAXED = "already_taxed"      # Checking, savings (principal)
+    NOT_DRAWN = "not_drawn"              # Homes, private holdings, vehicles: owned, never drawn
+
+
+# Owned, but not money to draw on. By type, for an account with
+# no fire_role yet; classify_account adds the roles the Retirement projection leaves
+# alone (homes, private holdings, speculative). Until this existed a home sat in the
+# taxable group at its full value and was spent first, 40% of each draw as a gain.
+NOT_DRAWN_TYPES = frozenset({AccountType.REAL_ESTATE, AccountType.PRIVATE, AccountType.VEHICLE})
+# Two more roles that hold no spendable money: a vehicle ("depreciating", see
+# api/setup.VALID_FIRE_ROLES) and bookkeeping rows ("system", which net worth skips too).
+OTHER_NOT_DRAWN_ROLES = frozenset({"depreciating", "system"})
 
 
 # Tax year 2026 (IRS IR-2025-103). Until Dec 2026 these were 2025's figures under a
@@ -174,6 +185,7 @@ class AccountsByTaxTreatment:
     tax_free: list[Account] = field(default_factory=list)      # Roth, HSA
     taxable: list[Account] = field(default_factory=list)       # Brokerage, crypto
     already_taxed: list[Account] = field(default_factory=list) # Checking, savings
+    not_drawn: list[Account] = field(default_factory=list)     # Homes, private holdings, vehicles
 
     @property
     def tax_deferred_balance(self) -> float:
@@ -191,36 +203,9 @@ class AccountsByTaxTreatment:
     def already_taxed_balance(self) -> float:
         return sum(a.current_balance for a in self.already_taxed) / 100
 
-
-@dataclass
-class WithdrawalYearPlan:
-    """One year of the withdrawal sequence."""
-    year: int
-    age: float
-    from_taxable: float
-    from_deferred: float
-    from_roth: float
-    from_cash: float
-    roth_conversion: float
-    total_income: float
-    ordinary_income: float
-    capital_gains_income: float
-    federal_tax: float
-    state_tax: float
-    fica_tax: float
-    total_tax: float
-    effective_rate: float
-    after_tax_income: float
-    magi: float
-
-
-@dataclass
-class WithdrawalPlan:
-    """Multi-year optimized withdrawal sequence."""
-    years: list[WithdrawalYearPlan]
-    total_tax_paid: float
-    average_effective_rate: float
-    total_withdrawn: float
+    @property
+    def not_drawn_balance(self) -> float:
+        return sum(a.current_balance for a in self.not_drawn) / 100
 
 
 @dataclass
@@ -271,7 +256,7 @@ class ACAResult:
 # ---------------------------------------------------------------------------
 
 class TaxEngine:
-    """Tax calculation, withdrawal sequencing, and Roth conversion planning."""
+    """Tax calculation, accounts by tax treatment, and Roth conversion planning."""
 
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -293,10 +278,6 @@ class TaxEngine:
             # Assumed marginal rate on future RMDs, used to estimate Roth
             # conversion savings (at 73+ with SS income, 22-24% is typical).
             "assumed_rmd_marginal_rate": 0.24,
-            # REAL yield on the cash bucket in the withdrawal plan. Default 0:
-            # cash holds purchasing power (HYSA ≈ inflation). Positive only if
-            # cash is parked meaningfully above inflation.
-            "cash_yield_rate": 0.0,
         }
         if config.custom_assumptions and "tax" in config.custom_assumptions:
             defaults.update(config.custom_assumptions["tax"])
@@ -573,13 +554,32 @@ class TaxEngine:
 
     @staticmethod
     def classify_account(account: Account) -> TaxTreatment:
-        """Map an account's type to its tax treatment."""
-        # Check for override in custom_data
+        """Which tax group an account belongs to. In this order:
+
+        1. `custom_data.tax_treatment`, when set to one of the TaxTreatment values.
+        2. NOT_DRAWN for what is owned but is not money to draw on: by fire_role
+           where one is set (a home or its loan, a private holding, speculative,
+           depreciating, system: the roles the Retirement projection leaves alone
+           too), and by type for a home, a private holding or a vehicle.
+        3. Everything else by its type.
+        """
+        from app.engines.fire_projections import (
+            ILLIQUID_ROLES, RE_ASSET_ROLES, RE_LIABILITY_ROLES, SPECULATIVE_ROLES,
+        )
+
         if account.custom_data and "tax_treatment" in account.custom_data:
             try:
                 return TaxTreatment(account.custom_data["tax_treatment"])
             except ValueError:
                 pass
+
+        role = (account.fire_role or "").lower().strip()
+        if (
+            role in RE_ASSET_ROLES | RE_LIABILITY_ROLES | ILLIQUID_ROLES | SPECULATIVE_ROLES
+            or role in OTHER_NOT_DRAWN_ROLES
+            or account.account_type in NOT_DRAWN_TYPES
+        ):
+            return TaxTreatment.NOT_DRAWN
 
         mapping = {
             AccountType.FOUR_OH_ONE_K: TaxTreatment.TAX_DEFERRED,
@@ -588,12 +588,9 @@ class TaxEngine:
             AccountType.HSA: TaxTreatment.TAX_FREE,
             AccountType.TAXABLE: TaxTreatment.TAXABLE,
             AccountType.CRYPTO: TaxTreatment.TAXABLE,
-            AccountType.REAL_ESTATE: TaxTreatment.TAXABLE,
-            AccountType.PRIVATE: TaxTreatment.TAXABLE,
             AccountType.CHECKING: TaxTreatment.ALREADY_TAXED,
             AccountType.SAVINGS: TaxTreatment.ALREADY_TAXED,
             AccountType.CREDIT_CARD: TaxTreatment.ALREADY_TAXED,
-            AccountType.VEHICLE: TaxTreatment.ALREADY_TAXED,
             AccountType.OTHER: TaxTreatment.ALREADY_TAXED,
         }
         return mapping.get(account.account_type, TaxTreatment.ALREADY_TAXED)
@@ -617,328 +614,12 @@ class TaxEngine:
                 grouped.tax_free.append(acct)
             elif treatment == TaxTreatment.TAXABLE:
                 grouped.taxable.append(acct)
+            elif treatment == TaxTreatment.NOT_DRAWN:
+                grouped.not_drawn.append(acct)
             else:
                 grouped.already_taxed.append(acct)
 
         return grouped
-
-    # -----------------------------------------------------------------------
-    # Withdrawal sequencing optimizer
-    # -----------------------------------------------------------------------
-
-    async def optimize_withdrawal_sequence(
-        self,
-        years: int = 10,
-        target_bracket_rate: float = 0.22,
-        roth_conversions_enabled: bool = True,
-        scenario_id: uuid_mod.UUID | None = None,
-    ) -> WithdrawalPlan:
-        """Produce a year-by-year tax-aware withdrawal plan.
-
-        Withdrawals follow a fixed order each year:
-        1. Taxable accounts first (only the gains portion taxed, at LTCG rates)
-        2. Tax-deferred next (ordinary income)
-        3. Tax-free (Roth) last (preserve tax-free growth)
-        4. Cash as absolute last resort
-
-        On top of the fixed order, two tax-aware adjustments per year:
-        - RMDs force a minimum deferred withdrawal at rmd_start_age+; any
-          excess above the spending need is redeposited into taxable.
-        - During the golden window (retired, pre-SS, pre-RMD), tax-deferred
-          dollars are Roth-converted up to the target bracket ceiling
-          (bracket-fill), controlled by roth_conversions_enabled.
-
-        REAL-TERMS frame (today's dollars), consistent with the projection
-        engine and Monte Carlo: spending keeps its purchasing power (the
-        plan's own bills, plan_year_bills), balances compound at the REAL return, and the tax brackets /
-        standard deduction stay frozen at today's levels — which is the
-        correct real-terms model because the IRS indexes them to inflation
-        annually (a nominal simulation against frozen brackets manufactures
-        phantom bracket creep).
-
-        Simplification: taxes are reported but not deducted from balances
-        (the plan shows the tax cost of the sequence, not net-of-tax wealth).
-
-        IncomeSource.is_taxable gates the tax computation: a source flagged
-        non-taxable (or entered net-of-tax — flag it False) still offsets
-        spending need but contributes nothing to ordinary income, FICA, or
-        MAGI. Enter gross amounts with is_taxable=True to have the engine
-        tax them.
-
-        Config comes from get_effective_config (active scenario merged, or
-        an explicit scenario_id) — same as the projection engines.
-        """
-        from app.engines.fire_projections import FireProjectionsEngine, plan_year_bills
-
-        fire_engine = FireProjectionsEngine(self.db)
-        config = await fire_engine.get_effective_config(scenario_id)
-        tax_config = self._get_tax_config(config)
-        filing_status = tax_config["filing_status"]
-        state_rate = tax_config["state_tax_rate"]
-        std_deduction = self._get_standard_deduction(tax_config)
-        brackets = self._get_brackets(tax_config)
-        cost_basis_pct = tax_config.get("cost_basis_pct", 0.60)
-
-        accounts = await self.get_accounts_by_tax_treatment()
-        income_sources = await self._get_active_income_sources()
-        retirement_date = self._get_retirement_date(config)
-
-        annual_spending_cents = config.target_annual_spending or 12_000_000  # default $120K
-        annual_need = annual_spending_cents / 100
-        ca = config.custom_assumptions or {}
-        plan_has_homes = any(isinstance(s, dict) for s in ca.get("property_sales") or [])
-        # REAL yield on cash — default 0 (cash holds purchasing power at
-        # best; set positive for HYSA-parked cash, negative for checking).
-        cash_yield = tax_config.get("cash_yield_rate", 0.0)
-
-        today = date.today()
-        year_plans: list[WithdrawalYearPlan] = []
-        total_tax = 0.0
-        total_withdrawn = 0.0
-        total_gross_all_years = 0.0
-
-        # Track account balances across years
-        deferred_balance = accounts.tax_deferred_balance
-        roth_balance = accounts.tax_free_balance
-        taxable_balance = accounts.taxable_balance
-        cash_balance = accounts.already_taxed_balance
-
-        # REAL growth rate for invested balances: (1+nominal)/(1+inflation) − 1
-        inflation = config.expected_inflation_rate / 100
-        annual_return = (1 + config.expected_annual_return / 100) / (1 + inflation) - 1
-
-        for yr in range(years):
-            current_year = today.year + yr
-            current_date = date(current_year, 1, 1)
-            age = self._compute_age(config, current_date)
-            is_retired = retirement_date and current_date >= retirement_date
-
-            # Spending: flat in real terms (constant purchasing power). Once retired, the
-            # plan's own bills: a home carried on top of the budget, rent after one sells,
-            # health insurance until Medicare, the step-down with age. Until Dec 2026
-            # this ran on the bare budget, so its tax described a cheaper life.
-            spending_need = annual_need
-            lost_rent = 0.0
-            if is_retired or plan_has_homes:
-                spending_need, income_change = plan_year_bills(
-                    config, current_year, today, annual_need / 12, age if is_retired else None)
-                lost_rent = max(0.0, -income_change)
-
-            # Income from sources (SS, pension, rental, etc.). Each type
-            # bucket tracks ALL income (it offsets spending need either way)
-            # plus a taxable portion gated by is_taxable — a source flagged
-            # non-taxable (or entered net-of-tax) covers spending but never
-            # enters the tax computation.
-            earned_income = 0.0
-            ss_income = 0.0
-            pension_income = 0.0
-            other_income = 0.0
-            taxable_earned = 0.0
-            taxable_ss = 0.0
-            taxable_pension = 0.0
-            taxable_other = 0.0
-
-            for src in income_sources:
-                # Day-prorated contribution for this calendar year (an ended
-                # salary counts its partial year, not the full annual amount).
-                # Working-years pay additionally stops at the retirement date
-                # without an explicit end_date; an explicit one always wins.
-                end_override = retirement_date if stops_at_retirement(src, retirement_date) else None
-                annual = _prorated_annual_for_year(src, current_year, end_override)
-                if annual <= 0:
-                    continue
-                if src.growth_rate and yr > 0:
-                    # growth_rate is a NOMINAL raise — deflate to real
-                    real_growth = (1 + src.growth_rate / 100) / (1 + inflation) - 1
-                    annual *= (1 + real_growth) ** yr
-
-                if src.income_type.value == "social_security":
-                    ss_income += annual
-                    taxable_ss += annual if src.is_taxable else 0.0
-                elif src.income_type.value == "pension":
-                    pension_income += annual
-                    taxable_pension += annual if src.is_taxable else 0.0
-                elif src.income_type.value in ("salary", "bonus", "side_hustle"):
-                    earned_income += annual
-                    taxable_earned += annual if src.is_taxable else 0.0
-                else:
-                    other_income += annual
-                    taxable_other += annual if src.is_taxable else 0.0
-
-            # Social Security from config (if not in income sources) —
-            # prorated in its first year (a mid-year start is half a year)
-            if config.social_security_monthly and config.date_of_birth and ss_income == 0:
-                ss_start = config.date_of_birth + relativedelta(years=config.social_security_start_age)
-                ss_income = (config.social_security_monthly * 12 / 100) * _year_fraction(
-                    current_year, start=ss_start)
-                taxable_ss = ss_income
-
-            # Pension from config — same first-year proration
-            if config.pension_monthly and config.pension_start_age and config.date_of_birth and pension_income == 0:
-                pension_start = config.date_of_birth + relativedelta(years=config.pension_start_age)
-                pension_income = (config.pension_monthly * 12 / 100) * _year_fraction(
-                    current_year, start=pension_start)
-                taxable_pension = pension_income
-
-            # A sold rental's income source has no end date of its own.
-            other_income = max(0.0, other_income - lost_rent)
-            taxable_other = max(0.0, taxable_other - lost_rent)
-
-            total_non_withdrawal_income = earned_income + ss_income + pension_income + other_income
-            withdrawal_needed = max(0, spending_need - total_non_withdrawal_income)
-
-            # Withdrawal sequencing — runs whenever spending exceeds income,
-            # pre-retirement included (a shortfall is a drawdown either way;
-            # previously pre-retirement years silently took no withdrawals).
-            from_taxable = 0.0
-            from_deferred = 0.0
-            from_roth = 0.0
-            from_cash = 0.0
-            capital_gains = 0.0
-            remaining_need = withdrawal_needed
-
-            if remaining_need > 0:
-                # Step 1: Draw from taxable first (preferential capital gains rates)
-                if taxable_balance > 0 and remaining_need > 0:
-                    draw = min(remaining_need, taxable_balance)
-                    from_taxable = draw
-                    # Only the gains portion is taxable
-                    capital_gains = draw * (1 - cost_basis_pct)
-                    taxable_balance -= draw
-                    remaining_need -= draw
-
-                # Step 2: Draw from tax-deferred (ordinary income, fill lower brackets)
-                if deferred_balance > 0 and remaining_need > 0:
-                    draw = min(remaining_need, deferred_balance)
-                    from_deferred = draw
-                    deferred_balance -= draw
-                    remaining_need -= draw
-
-                # Step 3: Draw from Roth (tax-free, last resort)
-                if roth_balance > 0 and remaining_need > 0:
-                    draw = min(remaining_need, roth_balance)
-                    from_roth = draw
-                    roth_balance -= draw
-                    remaining_need -= draw
-
-                # Step 4: Cash/savings as absolute last resort
-                if cash_balance > 0 and remaining_need > 0:
-                    draw = min(remaining_need, cash_balance)
-                    from_cash = draw
-                    cash_balance -= draw
-                    remaining_need -= draw
-
-            # RMD check (age 73+): force minimum deferred withdrawal
-            roth_conversion = 0.0
-            if age >= config.rmd_start_age and deferred_balance > 0:
-                rmd_pct = 1 / _get_rmd_divisor(int(age))
-                rmd_amount = deferred_balance * rmd_pct
-                if rmd_amount > from_deferred:
-                    extra_rmd = rmd_amount - from_deferred
-                    from_deferred += extra_rmd
-                    deferred_balance -= extra_rmd
-                    # The forced excess isn't spent — it lands in taxable
-                    # (gross redeposit; taxes are reported, not deducted).
-                    taxable_balance += extra_rmd
-
-            # Golden-window Roth conversion: retired, pre-SS, pre-RMD — fill
-            # ordinary income up to the target bracket ceiling. Conversion is
-            # taxed as ordinary income this year but moves dollars out of the
-            # future-RMD pool into tax-free growth.
-            if (
-                roth_conversions_enabled
-                and is_retired
-                and ss_income == 0
-                and age < config.rmd_start_age
-                and deferred_balance > 0
-            ):
-                target_ceiling = 0.0
-                for bracket in brackets:
-                    if bracket["rate"] <= target_bracket_rate:
-                        target_ceiling = bracket["up_to"]
-                ordinary_so_far = (
-                    taxable_earned + taxable_ss * 0.85 + taxable_pension
-                    + from_deferred + taxable_other
-                )
-                # Fill so POST-DEDUCTION taxable income lands exactly at the
-                # bracket ceiling — the conversion also absorbs any unused
-                # standard deduction.
-                room = max(0.0, target_ceiling + std_deduction - ordinary_so_far)
-                roth_conversion = min(room, deferred_balance)
-                deferred_balance -= roth_conversion
-                roth_balance += roth_conversion
-
-            # Compute taxes (Roth conversion counts as ordinary income) —
-            # only the is_taxable portion of each income bucket enters.
-            ordinary_income = taxable_earned + taxable_ss * 0.85 + taxable_pension + from_deferred + roth_conversion + taxable_other
-            taxable_income = max(0, ordinary_income - std_deduction)
-
-            federal_breakdown = self.compute_federal_tax(taxable_income, filing_status, brackets)
-            cg_tax = self.compute_capital_gains_tax(capital_gains, taxable_income, filing_status)
-            federal_tax = federal_breakdown.total_federal_tax + cg_tax
-            state_tax = self._state_tax(
-                tax_config, income=ordinary_income - taxable_ss * 0.85 + capital_gains,
-                taxable=ordinary_income + capital_gains - std_deduction, federal=federal_tax)
-            fica_tax = self.compute_fica(taxable_earned, filing_status)
-            total_tax_year = federal_tax + state_tax + fica_tax
-
-            magi = self.compute_magi(
-                earned_income=taxable_earned,
-                social_security=taxable_ss,
-                pension=taxable_pension,
-                deferred_withdrawals=from_deferred,
-                roth_conversions=roth_conversion,
-                capital_gains=capital_gains,
-                dividend_income=taxable_other,
-            )
-
-            total_gross = (
-                total_non_withdrawal_income + from_taxable + from_deferred
-                + from_roth + from_cash
-            )
-            effective = total_tax_year / total_gross if total_gross > 0 else 0
-
-            year_plans.append(WithdrawalYearPlan(
-                year=current_year,
-                age=round(age, 1),
-                from_taxable=round(from_taxable, 2),
-                from_deferred=round(from_deferred, 2),
-                from_roth=round(from_roth, 2),
-                from_cash=round(from_cash, 2),
-                roth_conversion=round(roth_conversion, 2),
-                total_income=round(total_gross, 2),
-                ordinary_income=round(ordinary_income, 2),
-                capital_gains_income=round(capital_gains, 2),
-                federal_tax=round(federal_tax, 2),
-                state_tax=round(state_tax, 2),
-                fica_tax=round(fica_tax, 2),
-                total_tax=round(total_tax_year, 2),
-                effective_rate=round(effective, 4),
-                after_tax_income=round(total_gross - total_tax_year, 2),
-                magi=round(magi, 2),
-            ))
-
-            total_tax += total_tax_year
-            total_withdrawn += from_taxable + from_deferred + from_roth
-            total_gross_all_years += total_gross
-
-            # Grow remaining balances (cash at its own yield, not market return)
-            deferred_balance *= (1 + annual_return)
-            roth_balance *= (1 + annual_return)
-            taxable_balance *= (1 + annual_return)
-            cash_balance *= (1 + cash_yield)
-
-        # Effective rate over GROSS income (same denominator as each year's
-        # effective_rate) — dividing by withdrawals alone let income-year tax
-        # produce impossible >100% rates (fire-master#4).
-        avg_rate = total_tax / total_gross_all_years if total_gross_all_years > 0 else 0
-
-        return WithdrawalPlan(
-            years=year_plans,
-            total_tax_paid=round(total_tax, 2),
-            average_effective_rate=round(avg_rate, 4),
-            total_withdrawn=round(total_withdrawn, 2),
-        )
 
     # -----------------------------------------------------------------------
     # Roth conversion ladder planner
@@ -1154,6 +835,7 @@ class TaxEngine:
             age = self._compute_age(config, date.today())
         aca = self.compute_aca_eligibility(magi, household_size, age)
 
+        owned_not_drawn = [a for a in accounts.not_drawn if (a.fire_role or "").lower().strip() != "system"]
         return {
             "filing_status": filing_status,
             "gross_income": round(total_income, 2),
@@ -1189,6 +871,14 @@ class TaxEngine:
                 "taxable_accounts": [
                     {"name": a.name, "balance": a.current_balance / 100}
                     for a in accounts.taxable
+                ],
+                # Owned, but not money to draw on. Listed so a missing
+                # account is explained, not silently dropped. Bookkeeping rows
+                # ("system") are not something anyone owns, so they stay out.
+                "not_drawn": round(sum(a.current_balance for a in owned_not_drawn) / 100, 2),
+                "not_drawn_accounts": [
+                    {"name": a.name, "balance": a.current_balance / 100}
+                    for a in owned_not_drawn
                 ],
             },
             "aca": {

@@ -3,11 +3,11 @@
 // year is clipped (with a break mark and its true total) so it can't flatten
 // every other bar.
 
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { BAD, COLORS, SOURCE_ORDER, sourceValue, sourceWord, sourcesStory, type Plan, type SourceKey, type YearRow } from "./model";
 import { money, wholeAge } from "./format";
 import { DataTable, GridY, HoverLayer } from "./chartKit";
-import { clamp, cursorKeys, niceScale, useWidth } from "./chartMath";
+import { clamp, cursorKeys, niceScale, useBesideHeight, useWidth } from "./chartMath";
 import Readout, { type ReadoutEntry, type ReadoutRow } from "./Readout";
 
 const NAMES: Record<SourceKey, string> = {
@@ -26,12 +26,17 @@ export default function MoneySourcesChart({ plan, cursor, setCursor }: {
   const ys = plan.years;
   const keys = useMemo(() => SOURCE_ORDER.filter((k) => k === "cash" || plan.present.has(k)), [plan.present]);
   const narrow = width < 560;
+  // The chart and the table end level with the panel beside them.
+  const board = useRef<HTMLDivElement>(null);
+  const beside = useBesideHeight(board, plan);
+  const PAD = 28; // .rt-plot's own top and bottom padding
   // Every year's panel, for the readout's height (see Readout).
   const sizers = useMemo(() => ys.map((y) => entryForYear(plan, keys, y)), [plan, keys, ys]);
 
   const g = useMemo(() => {
     const W = Math.max(300, width - 12);
-    const L = narrow ? 48 : 58, R = 16, T = 22, plotH = narrow ? 240 : 300;
+    const L = narrow ? 48 : 58, R = 16, T = 22, foot = 46;
+    const plotH = Math.max(narrow ? 240 : 300, beside != null ? beside - PAD - T - foot : 0);
     const x0 = L, x1 = W - R, step = (x1 - x0) / Math.max(1, ys.length);
     const xc = (i: number) => x0 + (i + 0.5) * step;
     const tot = ys.map((t) => keys.reduce((s, k) => s + sourceValue(t, k), 0));
@@ -40,8 +45,8 @@ export default function MoneySourcesChart({ plan, cursor, setCursor }: {
     const s = niceScale(Math.max(1, clip ? ranked[1] * 1.08 : ranked[0] * 1.02), 4);
     const y = (v: number) => T + plotH - (Math.min(v, s.max) / s.max) * plotH;
     const everyN = ys.length > 20 ? 5 : ys.length > 10 ? 2 : 1;
-    return { W, H: T + plotH + 46, T, plotH, x0, x1, step, xc, tot, s, y, everyN };
-  }, [width, narrow, ys, keys]);
+    return { W, H: T + plotH + foot, T, plotH, x0, x1, step, xc, tot, s, y, everyN };
+  }, [width, narrow, ys, keys, beside]);
 
   if (!ys.length) return null;
   const cy = Number((plan.rows[clamp(cursor, 0, plan.rows.length - 1)]?.d ?? "").slice(0, 4));
@@ -55,12 +60,13 @@ export default function MoneySourcesChart({ plan, cursor, setCursor }: {
 
   return (
     <>
-      <div className="rt-board">
+      <div className="rt-board" ref={board}>
         <div ref={ref} className="rt-plot" tabIndex={0}
           aria-label="Where the spending money comes from, year by year. Use the arrow keys to move between years."
           onKeyDown={cursorKeys(12, cursor, lastMonth, setCursor)}>
           {table ? (
             <DataTable
+              height={beside != null ? beside - PAD : undefined}
               head={["Year", "Age", "Spending", ...[...keys].map((k) => (k === "income" ? capitalizeFirst(sourceWord(plan, "income")) : NAMES[k].replace(/^From the |^From /, "").replace(/^./, (c) => c.toUpperCase()))), "Into brokerage", "Added to cash", ...(plan.taxesOn ? ["Income tax"] : [])]}
               rows={ys.map((y) => [y.y, wholeAge(y.a), y.spend, ...keys.map((k) => sourceValue(y, k)), y.invested, y.toCash, ...(plan.taxesOn ? [y.tax] : [])])}
             />

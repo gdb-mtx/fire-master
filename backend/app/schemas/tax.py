@@ -33,6 +33,9 @@ class AccountBalanceSummary(BaseModel):
     tax_deferred_accounts: list[AccountBalanceDetail] = []
     tax_free_accounts: list[AccountBalanceDetail] = []
     taxable_accounts: list[AccountBalanceDetail] = []
+    # Homes, private holdings, vehicles, speculative: owned, not money to draw on.
+    not_drawn: float = 0.0
+    not_drawn_accounts: list[AccountBalanceDetail] = []
 
 
 class ACASnapshot(BaseModel):
@@ -63,36 +66,6 @@ class BracketAnalysisResponse(BaseModel):
     bracket_room: BracketRoomResponse
     account_balances: AccountBalanceSummary
     aca: ACASnapshot
-
-
-# --- Withdrawal Plan ---
-
-
-class WithdrawalYearResponse(BaseModel):
-    year: int
-    age: float
-    from_taxable: float
-    from_deferred: float
-    from_roth: float
-    from_cash: float = 0.0
-    roth_conversion: float
-    total_income: float
-    ordinary_income: float
-    capital_gains_income: float
-    federal_tax: float
-    state_tax: float
-    fica_tax: float
-    total_tax: float
-    effective_rate: float
-    after_tax_income: float
-    magi: float
-
-
-class WithdrawalPlanResponse(BaseModel):
-    years: list[WithdrawalYearResponse]
-    total_tax_paid: float
-    average_effective_rate: float
-    total_withdrawn: float
 
 
 # --- Roth Conversion Plan ---

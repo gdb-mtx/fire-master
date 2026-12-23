@@ -31,8 +31,8 @@ from app.engines.tax_engine import (
     AccountsByTaxTreatment,
     TaxEngine,
 )
-from app.engines.withdrawal_tax import YearIncome, year_tax
-from app.models.enums import IncomeType
+from app.models.account import Account
+from app.models.enums import AccountType, DataSource, IncomeType
 
 from .conftest import FROZEN_TODAY, _make_fire_config
 
@@ -256,167 +256,119 @@ class TestRothConversionPlan:
 # Withdrawal sequencing
 # ---------------------------------------------------------------------------
 
-class TestWithdrawalSequence:
-    async def test_waterfall_order_taxable_first(self, base_fire_config, frozen_today_tax):
-        engine = _make_planning_engine(taxable=800_000, deferred=400_000, roth=200_000)
-        with _patch_config(base_fire_config):
-            plan = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        # Year 0 (2026): retirement is 2026-07 but the shortfall (no income
-        # mocked) draws through the waterfall anyway — a pre-retirement gap
-        # is a drawdown too (pre-fix, year 0 silently took nothing).
-        y0 = plan.years[0]
-        assert y0.from_taxable == pytest.approx(153_000, rel=1e-6)
-        # Year 1: spending is FLAT in real terms, health insurance comes on top;
-        # taxable still covers it.
-        y1 = plan.years[1]
-        assert y1.from_taxable == pytest.approx(153_000 + HEALTH, rel=1e-6)
-        assert y1.from_deferred == 0
-        assert y1.from_roth == 0
-        assert y1.capital_gains_income == pytest.approx(y1.from_taxable * 0.4)
+# ---------------------------------------------------------------------------
+# What the plan draws on: the grouping of accounts by tax treatment, run for real
+# ---------------------------------------------------------------------------
 
-    async def test_depletion_cascades(self, base_fire_config, frozen_today_tax):
-        engine = _make_planning_engine(taxable=150_000, deferred=300_000, roth=500_000)
-        with _patch_config(base_fire_config):
-            plan = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        y0, y1 = plan.years[0], plan.years[1]
-        # Year 0 drains taxable (150k < 153k need), deferred covers the rest.
-        assert y0.from_taxable == pytest.approx(150_000, rel=1e-6)
-        assert y0.from_deferred == pytest.approx(153_000 - 150_000, rel=1e-6)
-        # Year 1: taxable is empty — everything from deferred (flat real need).
-        assert y1.from_taxable == 0
-        assert y1.from_deferred == pytest.approx(153_000 + HEALTH, rel=1e-6)
+def _owned(name, account_type, dollars, role=None, custom_data=None, is_asset=True) -> Account:
+    """A real Account row, attached to no session. The grouping reads its type,
+    fire_role and custom_data; a bare mock would answer anything."""
+    return Account(
+        name=name, account_type=account_type, current_balance=round(dollars * 100),
+        fire_role=role, custom_data=custom_data, is_asset=is_asset,
+        include_in_net_worth=True, source=DataSource.MANUAL,
+    )
 
-    async def test_rmd_forced_at_73_excess_lands_in_taxable(self, frozen_today_tax):
-        """Age 73+: the full RMD comes out of deferred even when spending needs
-        far less, and the unspent excess is redeposited into taxable — visible
-        as taxable draws in the following year (pre-fix, taxable stayed 0 and
-        the excess RMD simply vanished from the model)."""
-        config = _make_fire_config(
-            date_of_birth=date(1953, 6, 1),  # age 73.6 in plan year 2027
-            target_annual_spending=3_000_000,  # $30K — far below the RMD
-            social_security_monthly=None,
-        )
-        engine = _make_planning_engine(deferred=2_000_000)
-        with _patch_config(config):
-            plan = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        y0, y1, y2 = plan.years[0], plan.years[1], plan.years[2]
-        need = 30_000 * 0.85  # the plan's step-down from 70; past Medicare, no insurance
-        # 2026 (age 72.6): below RMD age → draws only what spending needs.
-        assert y0.from_deferred == pytest.approx(need)
-        # 2027 (73.6): RMD divisor 26.5 forces the minimum on the post-draw
-        # balance (model simplification vs the IRS prior-Dec-31 basis).
-        # Balances grow at the REAL return (1.07/1.03); spending flat real.
-        real_growth = 1.07 / 1.03
-        deferred_after_draw = (2_000_000 - need) * real_growth - need
-        assert y1.from_deferred == pytest.approx(deferred_after_draw / 26.5, rel=1e-6)
-        assert y1.from_deferred > need
-        # 2028: spending is drawn from taxable — the redeposited RMD excess.
-        assert y2.from_taxable == pytest.approx(need, rel=1e-6)
 
-    async def test_pays_for_the_plan_not_just_the_budget(self, frozen_today_tax):
-        """A home on top of the budget costs until it sells, then rent; one inside it
-        comes off when sold, and its rental income goes with it."""
-        config = _make_fire_config(target_annual_spending=6_000_000)
-        config.custom_assumptions = {"tax": {"state_tax_rate": 0}, "property_sales": [
-            {"key": "cabin", "monthly_cost": 1_000, "in_base_burn": False, "sale_date": "2028-01"},
-            {"key": "duplex", "monthly_cost": 500, "in_base_burn": True, "monthly_income": 700,
-             "post_sale_rent": 1_500, "sale_date": "2028-07"},
-        ]}
-        engine = _make_planning_engine(taxable=900_000, income_sources=[
-            _income_source("Duplex", IncomeType.RENTAL, 8_400)])
-        with _patch_config(config):
-            plan = await engine.optimize_withdrawal_sequence(years=4, roth_conversions_enabled=False)
-        by_year = {y.year: y.from_taxable for y in plan.years}
-        assert by_year[2027] == pytest.approx(60_000 + 12_000 + HEALTH - 8_400)
-        assert by_year[2028] == pytest.approx(60_000 + 6 * 1_000 + HEALTH - 6 * 700)
-        assert by_year[2029] == pytest.approx(60_000 + 12 * 1_000 + HEALTH)
+def _engine_over_accounts(accounts, income_sources=()) -> TaxEngine:
+    """TaxEngine whose account query answers with real rows, so the grouping by tax
+    treatment runs (every other test in this file replaces it with a ready-made
+    grouping). The fake applies the query's own WHERE: assets that count in net worth."""
+    rows = MagicMock()
+    rows.scalars.return_value.all.return_value = [
+        a for a in accounts if a.is_asset and a.include_in_net_worth]
+    db = AsyncMock()
+    db.execute.return_value = rows
+    engine = TaxEngine(db=db)
+    engine._get_active_income_sources = AsyncMock(return_value=list(income_sources))
+    return engine
 
-    async def test_a_state_with_its_own_schedule_uses_it(self, frozen_today_tax):
-        """Oregon by its table, the same one the Retirement projection uses, not a flat rate."""
-        config = _make_fire_config(healthcare_monthly_cost=None, social_security_monthly=0)
-        config.custom_assumptions = {"tax": {"state": "OR", "state_tax_rate": 50}}
-        engine = _make_planning_engine(deferred=2_000_000)
-        with _patch_config(config):
-            plan = await engine.optimize_withdrawal_sequence(years=2, roth_conversions_enabled=False)
-        y = plan.years[1]
-        same = year_tax(YearIncome(pretax=y.from_deferred), status="single", state="OR")
-        assert (y.federal_tax, y.state_tax) == (pytest.approx(same.federal, abs=1), pytest.approx(same.state, abs=1))
 
-    async def test_roth_conversion_fills_bracket_in_window(self, base_fire_config, frozen_today_tax):
-        engine = _make_planning_engine(taxable=800_000, deferred=400_000)
-        with _patch_config(base_fire_config):
-            plan = await engine.optimize_withdrawal_sequence(years=3)
-        y1 = plan.years[1]  # 2027: retired, pre-SS (2040), pre-RMD
-        # Zero other ordinary income → conversion = ceiling + std deduction,
-        # landing post-deduction taxable exactly at the 22% ceiling.
-        assert y1.roth_conversion == pytest.approx(CEILING_22 + STD_DED)
-        assert y1.ordinary_income - STD_DED == pytest.approx(CEILING_22)
-        # Toggle off → no conversions anywhere.
-        with _patch_config(base_fire_config):
-            plan_off = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        assert all(y.roth_conversion == 0 for y in plan_off.years)
+def _household(roles=True, extra=()) -> list[Account]:
+    """A home with a loan, a private holding, savings and a 401(k). No brokerage
+    account. roles=False is an install where no fire_role has been set yet."""
+    def r(role):
+        return role if roles else None
+    return [
+        _owned("Home", AccountType.REAL_ESTATE, 600_000, r("primary_residence")),
+        _owned("Home loan", AccountType.REAL_ESTATE, 250_000, r("primary_mortgage"), is_asset=False),
+        _owned("Startup shares", AccountType.PRIVATE, 80_000, r("illiquid_private")),
+        _owned("Savings", AccountType.SAVINGS, 120_000, r("cash_reserve")),
+        _owned("401(k)", AccountType.FOUR_OH_ONE_K, 500_000, r("retirement_core")),
+        *extra,
+    ]
 
-    async def test_year_tax_matches_primitives(self, base_fire_config, frozen_today_tax, tax_engine):
-        engine = _make_planning_engine(taxable=800_000, deferred=400_000)
-        with _patch_config(base_fire_config):
-            plan = await engine.optimize_withdrawal_sequence(years=2)
-        y1 = plan.years[1]
-        taxable_income = max(0, y1.ordinary_income - STD_DED)
-        fed = tax_engine.compute_federal_tax(taxable_income).total_federal_tax
-        cg = tax_engine.compute_capital_gains_tax(y1.capital_gains_income, taxable_income)
-        state = tax_engine.compute_state_tax(
-            y1.ordinary_income + y1.capital_gains_income - STD_DED, STATE_RATE)
-        assert y1.federal_tax == pytest.approx(fed + cg, abs=0.02)
-        assert y1.state_tax == pytest.approx(state, abs=0.02)
-        assert y1.fica_tax == 0  # no earned income in retirement
-        assert y1.total_tax == pytest.approx(fed + cg + state, abs=0.05)
 
-    async def test_totals_consistent(self, base_fire_config, frozen_today_tax):
-        engine = _make_planning_engine(taxable=500_000, deferred=300_000, roth=200_000)
-        with _patch_config(base_fire_config):
-            plan = await engine.optimize_withdrawal_sequence(years=5)
-        total_drawn = sum(y.from_taxable + y.from_deferred + y.from_roth for y in plan.years)
-        total_tax = sum(y.total_tax for y in plan.years)
-        assert plan.total_withdrawn == pytest.approx(total_drawn, abs=0.05)
-        assert plan.total_tax_paid == pytest.approx(total_tax, abs=0.05)
-        if total_drawn > 0:
-            assert plan.average_effective_rate == pytest.approx(total_tax / total_drawn, abs=1e-4)
+def _sixty_a_year():
+    """$60,000 a year, nothing else: no health insurance on top, no Social Security yet."""
+    return _make_fire_config(target_annual_spending=6_000_000, healthcare_monthly_cost=None)
 
-    async def test_cash_draws_visible_and_real_yield(self, frozen_today_tax):
-        """Cash draws are recorded per year (previously invisible in the
-        response). In real terms cash is FLAT by default (holds purchasing
-        power, earns nothing above inflation); a configured positive REAL
-        yield compounds. Cash-only plan, $170K vs $60K flat spending —
-        year 2's partial draw pins the behavior exactly."""
-        # Default: real yield 0 → cash balance just depletes
-        config = _make_fire_config(target_annual_spending=6_000_000, healthcare_monthly_cost=None)  # $60K
-        engine = _make_planning_engine(cash=170_000)
-        with _patch_config(config):
-            plan = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        y0, y1, y2 = plan.years
-        assert y0.from_cash == pytest.approx(60_000)
-        assert y1.from_cash == pytest.approx(60_000)
-        assert y2.from_cash == pytest.approx(170_000 - 120_000)  # the flat remainder
-        # Cash draws count as spendable income in the year rows
-        assert y0.total_income == pytest.approx(y0.from_cash)
-        assert y0.after_tax_income == pytest.approx(y0.from_cash - y0.total_tax)
 
-        # Configured +2% REAL yield (HYSA above inflation) → compounds
-        config2 = _make_fire_config(target_annual_spending=6_000_000, healthcare_monthly_cost=None)
-        config2.custom_assumptions["tax"] = {
-            **config2.custom_assumptions["tax"], "cash_yield_rate": 0.02,
-        }
-        with _patch_config(config2):
-            plan2 = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        # ((170k − 60k)·1.02 − 60k)·1.02 = 53,244 — year 2 drains it exactly
-        expected_y2 = ((170_000 - 60_000) * 1.02 - 60_000) * 1.02
-        assert plan2.years[2].from_cash == pytest.approx(expected_y2, abs=1.0)
+class TestWhatThePlanDrawsOn:
+    @staticmethod
+    async def _names(accounts) -> dict[str, list[str]]:
+        g = await _engine_over_accounts(accounts).get_accounts_by_tax_treatment()
+        return {k: [a.name for a in getattr(g, k)]
+                for k in ("tax_deferred", "tax_free", "taxable", "already_taxed", "not_drawn")}
+
+    @pytest.mark.parametrize("roles", [True, False], ids=["roles set", "no roles yet"])
+    async def test_a_home_is_not_brokerage_money(self, roles):
+        """A home and a private holding were filed as taxable money, to be sold first
+        with 40% of each sale taxed as a gain. They are owned, not drawn on."""
+        g = await self._names(_household(roles=roles))
+        assert g["taxable"] == []
+        assert g["not_drawn"] == ["Home", "Startup shares"]
+        assert (g["tax_deferred"], g["already_taxed"]) == (["401(k)"], ["Savings"])
+
+    async def test_a_brokerage_account_is_the_only_taxable_money(self):
+        g = await self._names(_household(extra=[_owned("Brokerage", AccountType.TAXABLE, 50_000)]))
+        assert g["taxable"] == ["Brokerage"]
+
+    @pytest.mark.parametrize("role", ["depreciating", None], ids=["role set", "no role yet"])
+    async def test_a_vehicle_is_not_cash(self, role):
+        g = await self._names([_owned("Savings", AccountType.SAVINGS, 30_000, "cash_reserve"),
+                               _owned("Truck", AccountType.VEHICLE, 40_000, role)])
+        assert (g["already_taxed"], g["not_drawn"]) == (["Savings"], ["Truck"])
+
+    async def test_speculative_money_is_not_drawn_but_unmarked_crypto_is_taxable(self):
+        """Crypto marked speculative is left alone, as the Retirement projection and the
+        Runway leave it. Crypto nobody has marked can be sold any day, so it stays taxable."""
+        g = await self._names([_owned("Marked", AccountType.CRYPTO, 200_000, "speculative"),
+                               _owned("Unmarked", AccountType.CRYPTO, 200_000)])
+        assert (g["not_drawn"], g["taxable"]) == (["Marked"], ["Unmarked"])
+
+    async def test_the_account_override_still_decides(self):
+        """custom_data.tax_treatment wins over both the type and the role."""
+        g = await self._names([
+            _owned("Bond fund", AccountType.TAXABLE, 300_000, custom_data={"tax_treatment": "already_taxed"}),
+            _owned("Locked shares", AccountType.TAXABLE, 300_000, custom_data={"tax_treatment": "not_drawn"}),
+            _owned("Sellable home", AccountType.REAL_ESTATE, 300_000, "primary_residence", custom_data={"tax_treatment": "taxable"}),
+        ])
+        assert (g["already_taxed"], g["not_drawn"], g["taxable"]) == (["Bond fund"], ["Locked shares"], ["Sellable home"])
+
+
+    async def test_bracket_analysis_names_what_is_left_out(self, frozen_today_tax):
+        """The taxable group holds brokerage money only. The home (at its value, the
+        loan is a debt and was never in any group) and the private holding are
+        listed as not drawn, so nothing owned goes missing from the answer."""
+        engine = _engine_over_accounts(_household())
+        with _patch_config(_sixty_a_year()):
+            balances = (await engine.analyze_brackets())["account_balances"]
+        assert (balances["taxable"], balances["taxable_accounts"]) == (0, [])
+        assert balances["not_drawn"] == pytest.approx(680_000)
+        assert [a["name"] for a in balances["not_drawn_accounts"]] == ["Home", "Startup shares"]
+        assert balances["tax_deferred"] == pytest.approx(500_000)
+        assert balances["already_taxed"] == pytest.approx(120_000)
+
+    async def test_a_bookkeeping_row_is_not_listed_as_owned(self, frozen_today_tax):
+        """A "system" row (imported history, say) is no one's asset: it stays out of
+        the not-drawn list and its total, and is still never drawn."""
+        engine = _engine_over_accounts(_household() + [_owned("History", AccountType.OTHER, 900_000, role="system")])
+        with _patch_config(_sixty_a_year()):
+            balances = (await engine.analyze_brackets())["account_balances"]
+        assert balances["not_drawn"] == pytest.approx(680_000)
+        assert "History" not in [a["name"] for a in balances["not_drawn_accounts"]]
+        assert balances["already_taxed"] == pytest.approx(120_000)
 
 
 # ---------------------------------------------------------------------------
@@ -425,15 +377,6 @@ class TestWithdrawalSequence:
 # ---------------------------------------------------------------------------
 
 class TestScenarioAwareness:
-    async def test_withdrawal_plan_forwards_scenario_id(self, base_fire_config, frozen_today_tax):
-        import uuid
-
-        sid = uuid.uuid4()
-        engine = _make_planning_engine(cash=100_000)
-        with _patch_config(base_fire_config) as eff:
-            await engine.optimize_withdrawal_sequence(
-                years=1, roth_conversions_enabled=False, scenario_id=sid)
-        eff.assert_awaited_once_with(sid)
 
     async def test_roth_plan_forwards_scenario_id(self, base_fire_config, frozen_today_tax):
         import uuid
@@ -444,23 +387,6 @@ class TestScenarioAwareness:
             await engine.plan_roth_conversions(scenario_id=sid)
         eff.assert_awaited_once_with(sid)
 
-    async def test_scenario_spending_changes_the_plan(self, frozen_today_tax):
-        """A scenario that overrides target_annual_spending must change the
-        withdrawal sequence — pre-fix, scenarios had zero effect here."""
-        base = _make_fire_config(target_annual_spending=6_000_000)   # $60K
-        merged = _make_fire_config(target_annual_spending=12_000_000)  # $120K override
-        engine = _make_planning_engine(taxable=500_000)
-        with _patch_config(base):
-            plan_base = await engine.optimize_withdrawal_sequence(
-                years=1, roth_conversions_enabled=False)
-        engine2 = _make_planning_engine(taxable=500_000)
-        with _patch_config(merged):
-            plan_scenario = await engine2.optimize_withdrawal_sequence(
-                years=1, roth_conversions_enabled=False)
-        assert plan_base.years[0].from_taxable == pytest.approx(60_000)
-        assert plan_scenario.years[0].from_taxable == pytest.approx(120_000)
-
-
 # ---------------------------------------------------------------------------
 # is_taxable gating (fire-master#4)
 # ---------------------------------------------------------------------------
@@ -469,92 +395,6 @@ class TestIsTaxable:
     """Regression tests for fire-master#4: IncomeSource.is_taxable was
     stored and echoed by the API but never read by the engine layer — every
     active source was taxed by income_type alone."""
-
-    async def test_non_taxable_source_pays_zero_tax(self, frozen_today_tax):
-        """A non-taxable source covering all spending → zero tax, zero
-        withdrawals, zero effective rate. The pre-fix engine taxed it as
-        ordinary income."""
-        config = _make_fire_config(target_annual_spending=6_000_000)  # $60K
-        benefit = _income_source("VA benefit", IncomeType.OTHER, 80_000,
-                                 taxable=False)
-        engine = _make_planning_engine(deferred=0, income_sources=[benefit])
-        with _patch_config(config):
-            plan = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        assert plan.total_withdrawn == 0
-        assert plan.total_tax_paid == 0
-        assert plan.average_effective_rate == 0
-        for y in plan.years:
-            assert y.total_tax == 0
-            assert y.magi == 0
-
-    async def test_taxable_flag_still_taxed(self, frozen_today_tax):
-        """Differential pair: the same source flagged taxable IS taxed —
-        the gate reads the flag, it doesn't blanket-exempt income."""
-        config = _make_fire_config(target_annual_spending=6_000_000)
-        gross = _income_source("Gross pension-ish", IncomeType.OTHER, 80_000,
-                               taxable=True)
-        engine = _make_planning_engine(deferred=0, income_sources=[gross])
-        with _patch_config(config):
-            plan = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        assert plan.total_tax_paid > 0
-
-    async def test_non_taxable_salary_pays_no_fica(self, frozen_today_tax):
-        """A net-of-tax salary flagged non-taxable skips FICA too (it was
-        already withheld from the net amount)."""
-        config = _make_fire_config(
-            target_annual_spending=6_000_000, target_retirement_age=60)
-        net_salary = _income_source("Salary (net)", IncomeType.SALARY, 100_000,
-                                    taxable=False)
-        engine = _make_planning_engine(deferred=0, income_sources=[net_salary])
-        with _patch_config(config):
-            plan = await engine.optimize_withdrawal_sequence(
-                years=2, roth_conversions_enabled=False)
-        for y in plan.years:
-            assert y.fica_tax == 0
-            assert y.total_tax == 0
-
-    async def test_effective_rate_never_exceeds_100pct(self, frozen_today_tax):
-        """timswett's repro: taxable salary + non-taxable benefit, spending
-        covered by income (no withdrawals) over multiple years. The old
-        tax/withdrawals denominator produced >100% effective rates; the rate
-        is now tax over gross income."""
-        config = _make_fire_config(
-            target_annual_spending=9_000_000, target_retirement_age=60)  # $90K
-        salary = _income_source("Salary", IncomeType.SALARY, 100_000, taxable=True)
-        benefit = _income_source("Benefit", IncomeType.OTHER, 10_000, taxable=False)
-        engine = _make_planning_engine(
-            deferred=200_000, income_sources=[salary, benefit])
-        with _patch_config(config):
-            plan = await engine.optimize_withdrawal_sequence(
-                years=3, roth_conversions_enabled=False)
-        assert 0 < plan.average_effective_rate < 1
-
-    async def test_non_taxable_income_leaves_conversion_room_open(
-        self, frozen_today_tax,
-    ):
-        """Golden-window bracket-fill: a non-taxable source doesn't consume
-        bracket room, so the Roth conversion is larger by exactly its amount
-        vs the same source flagged taxable."""
-        def run(taxable_flag):
-            config = _make_fire_config(target_annual_spending=3_000_000)  # $30K
-            src = _income_source("Rental", IncomeType.RENTAL, 30_000,
-                                 taxable=taxable_flag)
-            return config, _make_planning_engine(
-                deferred=1_000_000, income_sources=[src])
-
-        config_t, engine_t = run(True)
-        with _patch_config(config_t):
-            plan_taxable = await engine_t.optimize_withdrawal_sequence(years=2)
-        config_n, engine_n = run(False)
-        with _patch_config(config_n):
-            plan_non_taxable = await engine_n.optimize_withdrawal_sequence(years=2)
-
-        # 2027 is the first retired year (persona retires Jul 2026)
-        conv_t = plan_taxable.years[1].roth_conversion
-        conv_n = plan_non_taxable.years[1].roth_conversion
-        assert conv_n - conv_t == pytest.approx(30_000, abs=1.0)
 
     async def test_bracket_analysis_excludes_non_taxable(
         self, base_fire_config, frozen_today_tax,

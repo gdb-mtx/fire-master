@@ -20,6 +20,8 @@ import Verdict from "../components/retirement/Verdict";
 import BeforeYouRely from "../components/retirement/BeforeYouRely";
 import BridgeCashChart from "../components/retirement/BridgeCashChart";
 import MoneySourcesChart from "../components/retirement/MoneySourcesChart";
+import HealthCoverChart from "../components/retirement/HealthCoverChart";
+import { coverAnswer, coverSaleCaveat, toCover } from "../components/retirement/cover";
 import HoldingsChart from "../components/retirement/HoldingsChart";
 import HowItWorks from "../components/retirement/HowItWorks";
 import PlanChapters from "../components/retirement/PlanChapters";
@@ -514,6 +516,11 @@ export default function RetirementPage() {
   );
 
   const chapters = useMemo(() => (plan ? toChapters(plan) : []), [plan]);
+  // Health cover before Medicare: each year's income against the limits. It reads the
+  // income the plan adds up for tax, so a plan with tax off can only offer to show it.
+  const cover = useMemo(() => (plan ? toCover(plan) : null), [plan]);
+  const coverNeedsTax = !!plan && !plan.taxesOn && !!projection?.health_cover?.limits.length &&
+    (projection.health_cover.medicare_from ?? "") > (plan.rows[0]?.d ?? "");
 
   // One time cursor shared by the chapters and the three charts. It opens on the first
   // moment that moves money (a sale or one-time money) in the next five years.
@@ -574,6 +581,24 @@ export default function RetirementPage() {
               <p className="answer">{sourcesAnswer(plan)}</p>
               <MoneySourcesChart plan={plan} cursor={at} setCursor={setCursor} />
             </section>
+
+            {(cover || coverNeedsTax) && (
+              <section className="rt-q" aria-labelledby="q-cover">
+                <h2 id="q-cover">Which years qualify for free health cover?</h2>
+                {cover ? (
+                  <>
+                    <p className="answer">{coverAnswer(cover)}</p>
+                    {coverSaleCaveat(cover) && <p className="answer">{coverSaleCaveat(cover)}</p>}
+                    <HealthCoverChart plan={plan} cover={cover} cursor={at} setCursor={setCursor} />
+                  </>
+                ) : (
+                  <p className="answer">
+                    Free cover depends on each year's income, and the plan only adds that up when it counts income tax.{" "}
+                    <button type="button" className="rt-linkbtn" onClick={() => setTaxes((was) => (was == null ? true : null))}>See it with tax</button>
+                  </p>
+                )}
+              </section>
+            )}
 
             <HowItWorks items={projection?.assumptions ?? []} />
           </div>

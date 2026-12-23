@@ -247,6 +247,33 @@ export interface ProjectionTaxYear {
   social_security: number;
   gains: number;
   interest: number;
+  // For the health-cover section (Dec 2026)
+  other?: number; // other taxed income (a pension, an annuity); never rent
+  taxed_social_security?: number;
+  foreign_tax_credit?: number; // tax withheld abroad that came off the federal bill
+  home_sale_gains?: number; // profit on a home sold this year
+  counted_income?: number; // what a health programme counts for the year
+}
+
+/** One programme's income limit for this household, in today's dollars. */
+export interface HealthCoverLimit {
+  key: string; // "medicaid" | "bridge"
+  name: string;
+  percent: number; // of the federal poverty guideline
+  yearly: number;
+  monthly: number;
+  tested: "month" | "year"; // the income it looks at
+}
+
+/** Income limits for free health cover before Medicare. */
+export interface HealthCover {
+  household: number;
+  guideline: number; // the federal poverty guideline for that household, a year
+  guideline_year: number;
+  state: string | null; // a state with its own limits; null = the general Medicaid limit
+  limits: HealthCoverLimit[]; // lowest first
+  medicare_from: string | null; // "YYYY-MM"
+  monthly_cost: number; // what the plan budgets for health insurance a month until then
 }
 
 /** One dollar figure the projection starts from, and where it came from. */
@@ -317,6 +344,7 @@ export interface WealthPoolProjection {
   assumptions?: ProjectionAssumption[];
   taxes_on?: boolean; // income tax on withdrawals (projection.withdrawal_taxes)
   tax_years?: ProjectionTaxYear[];
+  health_cover?: HealthCover | null;
   paid_until?: PaidUntil | null;
   inputs?: ProjectionInput[];
 }

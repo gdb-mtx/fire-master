@@ -47,12 +47,15 @@ from app.engines.live_inputs import (
 from app.engines.plan_months import is_closed, is_held, resolve_month_offset, sale_offset
 from app.engines.net_worth import NetWorthEngine
 from app.engines.tax_engine import _get_rmd_divisor
+from app.engines import health_cover
 from app.engines.withdrawal_tax import JOINT, YearIncome, state_name, year_tax
 from app.engines.spending import SpendingEngine
 from app.schemas.fire import (
     BridgeStatus,
     CashRule,
     FireNumberResponse,
+    HealthCover,
+    HealthCoverLimit,
     IncomeStream,
     LifetimeProjectionResponse,
     Milestone,
@@ -163,6 +166,29 @@ def amortized_payoff(s: dict, sale_m: int) -> float:
     return bal
 
 
+def _sale_price_and_gain(s: dict, sale_m: int, re_appreciation_rate: float) -> tuple[float, float]:
+    """A property_sales entry sold `sale_m` months from now: the price after agent
+    fees, and the taxed profit on it (over basis and any §121 exclusion)."""
+    appr = s.get("appreciation_rate")
+    appr = re_appreciation_rate if appr is None else appr
+    value_at_sale = float(s.get("value", 0)) * (1 + appr) ** (sale_m / 12)
+    gross_after_fees = value_at_sale * (1 - s.get("agent_fee_pct", 0))
+    gain = max(0.0, gross_after_fees - float(s.get("cost_basis", 0))
+               - float(s.get("section_121_exclusion", 0)))
+    return gross_after_fees, gain
+
+
+def property_sale_gain(s: dict, sale_m: int, re_appreciation_rate: float) -> float:
+    """The taxed profit on a property_sales entry: the same figure
+    property_sale_net_proceeds taxes. It is income in the year of the sale for
+    anything that looks at the year's income (the health-cover limits).
+
+    Measured against the `cost_basis` entered. Depreciation taken on a rental
+    lowers the real basis; unless the entry's basis is already net of it, the
+    real profit is larger than this."""
+    return _sale_price_and_gain(s, sale_m, re_appreciation_rate)[1]
+
+
 def property_sale_net_proceeds(s: dict, sale_m: int, re_appreciation_rate: float) -> float:
     """Net cash from a property_sales entry sold `sale_m` months from now: value
     appreciated (real) to the sale month, less agent fees, capital-gains tax
@@ -173,12 +199,7 @@ def property_sale_net_proceeds(s: dict, sale_m: int, re_appreciation_rate: float
     `recapture_tax` is a dollar amount the owner enters, not a formula: what is due
     depends on how the price splits between building and furnishings and on losses
     carried forward, which only the tax records know. Unset = none."""
-    appr = s.get("appreciation_rate")
-    appr = re_appreciation_rate if appr is None else appr
-    value_at_sale = float(s.get("value", 0)) * (1 + appr) ** (sale_m / 12)
-    gross_after_fees = value_at_sale * (1 - s.get("agent_fee_pct", 0))
-    gain = max(0.0, gross_after_fees - float(s.get("cost_basis", 0))
-               - float(s.get("section_121_exclusion", 0)))
+    gross_after_fees, gain = _sale_price_and_gain(s, sale_m, re_appreciation_rate)
     cap_gains_tax = gain * (s.get("ltcg_rate", 0) + s.get("state_tax_rate", 0))
     recapture_tax = max(0.0, float(s.get("recapture_tax") or 0))
     return max(0.0, gross_after_fees - cap_gains_tax - recapture_tax - amortized_payoff(s, sale_m))
@@ -232,33 +253,6 @@ def plan_property_lines(
             income -= float(s.get("monthly_income", 0) or 0) * occ
         elif not in_budget:
             spend += cost
-    return spend, income
-
-
-def plan_year_bills(
-    config: FireConfig, year: int, today: date, monthly_budget: float, age: float | None,
-) -> tuple[float, float]:
-    """One calendar year of the plan's bills, in dollars: the budget with each home as
-    the plan treats it (plan_property_lines), stepped down with age, plus health
-    insurance until Medicare. `age` is the age on Jan 1; None leaves out the last two
-    (still working: insurance is taken to be inside spending). Months already past in
-    the current year count as this month does.
-    Returns (spending, change in rental income from homes sold)."""
-    ca = config.custom_assumptions or {}
-    sales = [s for s in ca.get("property_sales") or [] if isinstance(s, dict)]
-    occupancy = ca.get("rental_occupancy_rate", 1.0)
-    health = _cents_to_dollars(config.healthcare_monthly_cost or 0)
-    spend = income = 0.0
-    for k in range(12):
-        m = max(0, (year - today.year) * 12 + (k + 1) - today.month)
-        home_spend, home_income = plan_property_lines(sales, m, today, occupancy)
-        month = monthly_budget + home_spend
-        if age is not None:
-            month *= _spending_multiplier(age + k / 12)
-            if age + k / 12 < (config.medicare_start_age or 65):
-                month += health
-        spend += month
-        income += home_income
     return spend, income
 
 
@@ -1721,6 +1715,9 @@ class FireProjectionsEngine:
         withheld = min(0.99, float(rrsp_cfg.get("withholding_rate") or 0))
         brokerage_basis = taxable * float(tax_cfg.get("cost_basis_pct", 0.6))
         income_by_year: dict[int, YearIncome] = {}
+        # Profit on homes sold, by year. Its tax is inside the sale's proceeds, so it
+        # never enters year_tax; it is still income that year for a health-cover limit.
+        sale_gain_by_year: dict[int, float] = {}
         tax_years: list[ProjectionTaxYear] = []
 
         def _tax_for(year: int) -> ProjectionTaxYear:
@@ -1730,11 +1727,16 @@ class FireProjectionsEngine:
                 flat_state_rate=float(tax_cfg.get("state_tax_rate") or 0),
                 over_65=year - dob.year >= 65, years_ahead=year - today.year, inflation=inflation,
             )
+            home = sale_gain_by_year.get(year, 0.0)
             return ProjectionTaxYear(
                 year=year, federal=round(t.federal), state=round(t.state), total=round(t.total),
                 pretax_withdrawals=round(inc.pretax), rrif=round(inc.foreign_pension),
                 social_security=round(inc.social_security), gains=round(inc.gains),
-                interest=round(inc.interest),
+                interest=round(inc.interest), other=round(inc.other),
+                taxed_social_security=round(t.taxable_social_security),
+                foreign_tax_credit=round(t.foreign_credit), home_sale_gains=round(home),
+                counted_income=round(inc.pretax + inc.foreign_pension + inc.social_security
+                                     + inc.gains + inc.interest + inc.other + home),
             )
         sales_by_month: dict[int, list[dict]] = {}
         generic_sold: dict[str, bool] = {}
@@ -2056,6 +2058,9 @@ class FireProjectionsEngine:
                     else:
                         taxable += net_proceeds
                         to_brokerage += net_proceeds
+                    if taxes_on and not is_closed(s):
+                        sale_gain_by_year[dt.year] = (
+                            sale_gain_by_year.get(dt.year, 0.0) + property_sale_gain(s, m, re_appreciation_rate))
                     if not is_closed(s):  # a closed sale already happened: no moment ahead
                         sale_moments.append(ProjectionMilestone(
                             month=m, age=round(age, 1), kind="sale",
@@ -2600,6 +2605,27 @@ class FireProjectionsEngine:
             assumptions=assumptions,
             taxes_on=taxes_on,
             tax_years=tax_years,
+            health_cover=self._health_cover(config, tax_cfg, tax_status, tax_state, healthcare_monthly, medicare_age),
+        )
+
+    @staticmethod
+    def _health_cover(
+        config: FireConfig, tax_cfg: dict, status: str, state: str | None,
+        monthly_cost: float, medicare_age: float,
+    ) -> HealthCover:
+        """The income limits for free health cover that apply to this household
+        (engines/health_cover.py), and when Medicare ends the question."""
+        household = health_cover.household_size(tax_cfg, status)
+        dob = config.date_of_birth
+        medicare = dob + relativedelta(months=round(medicare_age * 12)) if dob else None
+        return HealthCover(
+            household=household,
+            guideline=health_cover.poverty_guideline(household),
+            guideline_year=health_cover.GUIDELINE_YEAR,
+            state=health_cover.known_state(state),
+            limits=[HealthCoverLimit(**lim) for lim in health_cover.cover_limits(state, household)],
+            medicare_from=medicare.strftime("%Y-%m") if medicare else None,
+            monthly_cost=monthly_cost,
         )
 
     async def projection_inputs(

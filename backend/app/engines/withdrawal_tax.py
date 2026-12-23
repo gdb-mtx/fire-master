@@ -73,6 +73,7 @@ class YearTax:
     federal: float
     state: float
     taxable_social_security: float
+    foreign_credit: float = 0.0  # tax withheld abroad that came off the federal bill
 
     @property
     def total(self) -> float:
@@ -146,8 +147,10 @@ def year_tax(
     federal = _by_bracket(taxable, _steps(DEFAULT_BRACKETS[status]))
     # Credit for tax withheld abroad: at most the US tax on that same income. It
     # never touches the tax on gains.
+    foreign_credit = 0.0
     if inc.foreign_withheld > 0 and ordinary > 0:
-        federal -= min(inc.foreign_withheld, federal * inc.foreign_pension / ordinary)
+        foreign_credit = min(inc.foreign_withheld, federal * inc.foreign_pension / ordinary)
+        federal -= foreign_credit
     # Gains sit on top of ordinary income in their own brackets.
     gain_steps = _steps(LTCG_BRACKETS[status])
     federal += _by_bracket(taxable + taxable_gains, gain_steps) - _by_bracket(taxable, gain_steps)
@@ -157,7 +160,8 @@ def year_tax(
     if state_tax is None:
         state_tax = (taxable + taxable_gains) * max(0.0, flat_state_rate) / 100
 
-    return YearTax(federal=federal, state=state_tax, taxable_social_security=taxed_ss)
+    return YearTax(federal=federal, state=state_tax, taxable_social_security=taxed_ss,
+                   foreign_credit=foreign_credit)
 
 
 def state_name(state: str | None) -> str | None:

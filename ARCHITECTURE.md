@@ -251,7 +251,7 @@ The pool is **independent of property sales**: `custom_assumptions.taxable_pool.
 
 ### Required Minimum Distributions
 
-From `config.rmd_start_age` (default 73) the engine forces the IRS Uniform Lifetime minimum out of the tax-deferred IRAs — the same table and mechanics the tax engine's withdrawal planner uses (`_get_rmd_divisor`), on the IRA-A + IRA-B aggregate (the IRS aggregates traditional IRAs). Monthly approximation: `balance / divisor / 12`. When the month's voluntary draws (SEPP + IRA-B gap draw) already meet it nothing changes; otherwise the shortfall is forced out of IRA-B first, then IRA-A. Forced money is cash in hand: it covers whatever gap is still open that month, and the surplus is **not spending** — it is redeposited gross into the taxable pool, where next month's waterfall can draw it. `ira_draw` includes the forced amount (it IS a taxable distribution) and `rmd_redeposit` carries the redeposited part so the cash line never counts it; the chart gets an "RMDs at N" marker. Opt out with `projection.enforce_rmd = false`. Limitation: the divisor keys off the single `date_of_birth` — a two-owner household keyed to the younger owner starts RMDs later and divides by a larger factor, understating them (fire-master#14).
+From `config.rmd_start_age` (default 73) the engine forces the IRS Uniform Lifetime minimum out of the tax-deferred IRAs — the same table the tax engine holds (`_get_rmd_divisor`), on the IRA-A + IRA-B aggregate (the IRS aggregates traditional IRAs). Monthly approximation: `balance / divisor / 12`. When the month's voluntary draws (SEPP + IRA-B gap draw) already meet it nothing changes; otherwise the shortfall is forced out of IRA-B first, then IRA-A. Forced money is cash in hand: it covers whatever gap is still open that month, and the surplus is **not spending** — it is redeposited gross into the taxable pool, where next month's waterfall can draw it. `ira_draw` includes the forced amount (it IS a taxable distribution) and `rmd_redeposit` carries the redeposited part so the cash line never counts it; the chart gets an "RMDs at N" marker. Opt out with `projection.enforce_rmd = false`. Limitation: the divisor keys off the single `date_of_birth` — a two-owner household keyed to the younger owner starts RMDs later and divides by a larger factor, understating them (fire-master#14).
 
 **Month-0 hygiene** (related fix): one-off cashflow events dated before today are dropped rather than clamped to month 0 — otherwise a finished severance or paid expense reappears as a phantom month-0 flow. Recurring events start from today. (Known limitation: the day-based bucketing rounds events <~30 days out to month 0.)
 
@@ -315,6 +315,20 @@ the same waterfall, so the withdrawal that pays a tax bill is itself taxed a yea
 
 State tax: Oregon by its own schedule, any other state by the flat `tax.state_tax_rate`. Not modeled:
 the 3.8% investment tax, dividends, itemized deductions. Add a state in `STATES`, with its source.
+
+### Health-cover limits (Dec 2026)
+
+Before Medicare, free cover depends on income. `engines/health_cover.py` turns the federal poverty
+guideline (the one in `tax_engine`) into dollar limits for the household: Medicaid's 138%, checked by the
+month, and for a state in its `STATES` table that state's own (Oregon: OHP Bridge at 200%, checked by the
+year). The projection returns them as `health_cover`, with the month Medicare starts.
+
+Each `tax_years` entry carries `counted_income`: every taxed line with the WHOLE of Social Security, plus
+`home_sale_gains` (`property_sale_gain()`, the same profit `property_sale_net_proceeds()` taxes). A home
+sale's profit never enters `year_tax`, because its tax is already inside the proceeds; it is still income
+that year for a limit. Rent, work income and dividends are not counted, and the page says so. The limits
+rise with prices, so in today's dollars they are constants, like the tax tables. Nothing here moves money:
+the plan pays for health insurance until Medicare whatever the answer is.
 
 ### Paid until (Dec 2026)
 

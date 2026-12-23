@@ -184,6 +184,10 @@
 .rt .ms:hover { fill: var(--rt-ink); }
 .rt .ms.warn { fill: var(--rt-bad); font-weight: 600; }
 
+/* A short explanation beside the chart's tools. */
+.rt-tools { flex-wrap: wrap; row-gap: 6px; }
+.rt-tip { font-size: 14px; color: var(--rt-ink-2); white-space: nowrap; }
+
 /* Emphasis only while exploring: at rest every bar is full colour. */
 .rt-plot .bar { transition: opacity 0.15s ease; }
 .rt-plot:hover .bar, .rt-plot:focus-visible .bar { opacity: 0.42; }

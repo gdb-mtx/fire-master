@@ -29,6 +29,43 @@ docker compose exec backend uv run python ../scripts/upgrade_check.py
 
 ---
 
+## December 2026 — which years qualify for free health cover
+
+**In short:** the Retirement page gains a section that holds each year's income against the income
+limits for free health cover before Medicare. Tax Planning loses a table that was wrong.
+
+- **Retirement, "Which years qualify for free health cover?":** one bar per year before Medicare,
+  showing the income a health plan counts: IRA, 401(k) and RRIF withdrawals, all of Social Security,
+  profit on brokerage money or a home sold, and interest. The line is the limit for your household.
+  The panel beside it lists the parts, the limit and that year's income tax; "Show as a table" has
+  every year. It needs income tax on withdrawals switched on (or "See it with tax").
+- **The limits:** Medicaid's 138% of the federal poverty guideline, checked by the month. Oregon also
+  gets OHP Bridge, 200%, checked by the year. A joint return counts as two people. Not every state
+  covers adults up to the Medicaid limit; the "i" under the chart says where each figure comes from.
+- **What the bars leave out:** rent after its costs, pay from work and dividends. A home sale's
+  profit is measured against the cost basis in your plan; if depreciation was taken on a rental and
+  the basis you typed is before it, the real profit is larger.
+- **Tax Planning, Withdrawal Sequence:** removed, with its endpoint. It came from a separate
+  calculator that drew on homes and private investments as if they were cash. The Retirement page
+  has the plan's own years.
+- **Tax Planning, Accounts by Tax Treatment:** homes, private holdings, vehicles and anything marked
+  speculative are listed apart as not drawn on. They were counted as taxable money, or not shown.
+
+No migration and nothing to set. The Retirement projection's money is unchanged.
+
+### For agents: API changes
+
+- `GET /api/fire/wealth-projection`: new `health_cover` (`household`, `guideline`, `limits` with
+  `yearly`, `monthly` and `tested`, `medicare_from`, `monthly_cost`). Each `tax_years` entry gains
+  `other`, `taxed_social_security`, `foreign_tax_credit`, `home_sale_gains` and `counted_income`.
+- `GET /api/tax/bracket-analysis`: `account_balances` gains `not_drawn` and `not_drawn_accounts`;
+  `taxable` no longer includes homes or private holdings.
+- `GET /api/tax/withdrawal-plan` is removed, with the setting `tax.cash_yield_rate` that only it read.
+  Use `tax_years` on the wealth projection for year-by-year figures.
+- An account's `custom_data.tax_treatment` accepts `not_drawn`.
+
+---
+
 ## December 2026 — the same bills on every page
 
 **In short:** two projections and the Tracker measured you against less than your plan spends.

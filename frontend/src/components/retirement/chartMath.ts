@@ -1,7 +1,7 @@
 // Hooks and arithmetic shared by the Retirement charts (no components here,
 // so fast refresh keeps working on the component files).
 
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 
 export function useWidth<T extends HTMLElement>(fallback = 720) {
   const ref = useRef<T>(null);
@@ -17,6 +17,31 @@ export function useWidth<T extends HTMLElement>(fallback = 720) {
     return () => ro.disconnect();
   }, []);
   return [ref, width] as const;
+}
+
+/** The height the plot must have to end level with the readout beside it, or null
+ * when the readout sits below the plot (narrow screens) and the plot keeps its own.
+ * It measures the readout's content, not its box: the box stretches to the row, so
+ * following it would never let the board shrink again. */
+export function useBesideHeight(board: RefObject<HTMLElement | null>, dep: unknown) {
+  const [height, setHeight] = useState<number | null>(null);
+  useEffect(() => {
+    const el = board.current;
+    const panel = el?.querySelector<HTMLElement>(".rt-readout");
+    if (!el || !panel) return;
+    const measure = () => {
+      const box = el.getBoundingClientRect(), p = panel.getBoundingClientRect();
+      const last = panel.lastElementChild?.getBoundingClientRect();
+      const beside = p.left > box.left + 40;
+      const pad = parseFloat(getComputedStyle(panel).paddingBottom) || 0;
+      setHeight(beside && last ? Math.round(last.bottom - p.top + pad) : null);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [board, dep]);
+  return height;
 }
 
 function niceStep(raw: number) {

@@ -49,7 +49,6 @@ import type {
 } from "../types/fire";
 import type {
   BracketAnalysis,
-  WithdrawalPlan,
   RothConversionPlan,
   MonteCarloResult,
   SEPPResponse,
@@ -529,14 +528,6 @@ export function useBracketAnalysis() {
   return useQuery({
     queryKey: ["tax", "brackets"],
     queryFn: () => fetchJSON<BracketAnalysis>(`${BASE}/tax/bracket-analysis`),
-  });
-}
-
-export function useWithdrawalPlan(years: number = 10) {
-  return useQuery({
-    queryKey: ["tax", "withdrawal", years],
-    queryFn: () =>
-      fetchJSON<WithdrawalPlan>(`${BASE}/tax/withdrawal-plan?years=${years}`),
   });
 }
 

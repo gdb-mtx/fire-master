@@ -305,6 +305,35 @@ class ProjectionTaxYear(BaseModel):
     social_security: float  # the whole benefit; only part of it is taxed
     gains: float  # profit on what was sold from the brokerage
     interest: float
+    # Dec 2026, for the health-cover section of the Retirement page (additive)
+    other: float = 0  # other taxed income (a pension, an annuity); never rent
+    taxed_social_security: float = 0  # the part of the benefit the federal tax is on
+    foreign_tax_credit: float = 0  # tax withheld abroad that came off the federal bill
+    home_sale_gains: float = 0  # profit on a home sold this year; its own tax came out of the sale
+    # What a health programme counts: every line above with the whole of Social
+    # Security, and the profit on a home sale. Rent, work income and dividends are not in it.
+    counted_income: float = 0
+
+
+class HealthCoverLimit(BaseModel):
+    """One programme's income limit for this household, in today's dollars."""
+    key: str  # "medicaid" | "bridge"
+    name: str
+    percent: float  # of the federal poverty guideline
+    yearly: float
+    monthly: float
+    tested: str  # the income it looks at: one "month" or the whole "year"
+
+
+class HealthCover(BaseModel):
+    """Income limits for free health cover before Medicare (engines/health_cover.py)."""
+    household: int
+    guideline: float  # the federal poverty guideline for that household, a year
+    guideline_year: int
+    state: str | None = None  # a state with its own limits; None = the general Medicaid limit
+    limits: list[HealthCoverLimit] = []  # lowest first
+    medicare_from: str | None = None  # "YYYY-MM", for the plan's one birth date
+    monthly_cost: float = 0  # what the plan budgets for health insurance a month until then
 
 
 class ProjectionInput(BaseModel):
@@ -360,6 +389,7 @@ class WealthPoolProjection(BaseModel):
     # Income tax on withdrawals (projection.withdrawal_taxes), Dec 2026
     taxes_on: bool = False
     tax_years: list[ProjectionTaxYear] = []
+    health_cover: HealthCover | None = None
     # Filled by the API (each is its own pass over the plan)
     paid_until: PaidUntil | None = None
     inputs: list[ProjectionInput] = []

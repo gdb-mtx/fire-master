@@ -18,7 +18,6 @@ from app.schemas.tax import (
     SEPPResponse,
     TaxScenarioInput,
     TaxScenarioResponse,
-    WithdrawalPlanResponse,
 )
 
 router = APIRouter(prefix="/api/tax", tags=["tax"])
@@ -32,36 +31,6 @@ async def get_bracket_analysis(
     """Current year income position within brackets, room to next bracket."""
     engine = TaxEngine(db)
     return await engine.analyze_brackets()
-
-
-@router.get("/withdrawal-plan", response_model=WithdrawalPlanResponse)
-async def get_withdrawal_plan(
-    years: int = Query(default=10, ge=1, le=50),
-    target_bracket: float = Query(
-        default=0.22, ge=0.10, le=0.37,
-        description="Golden-window Roth conversions fill up to this bracket rate",
-    ),
-    roth_conversions: bool = Query(
-        default=True,
-        description="Enable bracket-fill Roth conversions during the golden window",
-    ),
-    scenario_id: UUID | None = Query(
-        default=None,
-        description="Plan against a specific scenario; defaults to the active scenario (or base config)",
-    ),
-    _user: str = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Tax-aware year-by-year withdrawal sequence (fixed order + RMDs +
-    golden-window bracket-fill Roth conversions)."""
-    engine = TaxEngine(db)
-    plan = await engine.optimize_withdrawal_sequence(
-        years=years,
-        target_bracket_rate=target_bracket,
-        roth_conversions_enabled=roth_conversions,
-        scenario_id=scenario_id,
-    )
-    return plan
 
 
 @router.get("/roth-conversion-plan", response_model=RothConversionPlanResponse)

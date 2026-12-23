@@ -85,33 +85,6 @@ def test_side_hustle_that_starts_in_retirement_pays(model):
 # Withdrawal plan (calendar-year proration) — persona retires 2026-07-01
 # ---------------------------------------------------------------------------
 
-async def _withdrawal_years(sources, years=3):
-    engine = _make_planning_engine(deferred=500_000, income_sources=sources)
-    with _patch_config(_make_fire_config(target_annual_spending=12_000_000)):
-        plan = await engine.optimize_withdrawal_sequence(years=years, roth_conversions_enabled=False)
-    return {y.year: y for y in plan.years}
-
-
-class TestWithdrawalPlan:
-    async def test_retirement_side_hustle_counts_from_its_start(self, frozen_today_tax):
-        consulting = _income_source("Consulting", IncomeType.SIDE_HUSTLE, 40_000,
-                                    start=date(2027, 1, 1))
-        y = await _withdrawal_years([consulting])
-        assert y[2026].fica_tax == 0
-        assert y[2027].fica_tax > 0 and y[2028].fica_tax > 0          # was 0: capped at 2026-07-01
-        assert y[2028].fica_tax == pytest.approx(y[2027].fica_tax)    # a full year, for life
-
-    async def test_explicit_end_after_retirement_is_honoured(self, frozen_today_tax):
-        working_on = _income_source("Salary", IncomeType.SALARY, 100_000, end=date(2027, 12, 31))
-        undated = _income_source("Salary", IncomeType.SALARY, 100_000)
-        honoured = await _withdrawal_years([working_on])
-        cut = await _withdrawal_years([undated])
-        assert honoured[2027].fica_tax > 0                            # was 0: capped at retirement
-        assert honoured[2028].fica_tax == 0
-        assert cut[2027].fica_tax == 0                                # undated job still stops
-        assert honoured[2026].fica_tax == pytest.approx(cut[2026].fica_tax * 2, rel=0.02)
-
-
 # ---------------------------------------------------------------------------
 # Roth-conversion ladder baseline — window opens at retirement (2026-07-01)
 # ---------------------------------------------------------------------------

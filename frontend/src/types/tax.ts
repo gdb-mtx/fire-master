@@ -27,6 +27,9 @@ export interface AccountBalanceSummary {
   tax_deferred_accounts: AccountBalanceDetail[];
   tax_free_accounts: AccountBalanceDetail[];
   taxable_accounts: AccountBalanceDetail[];
+  // Homes, private holdings, vehicles, speculative: owned, not money to draw on.
+  not_drawn?: number;
+  not_drawn_accounts?: AccountBalanceDetail[];
 }
 
 export interface ACASnapshot {
@@ -60,33 +63,6 @@ export interface BracketAnalysis {
 }
 
 // --- Withdrawal Plan ---
-
-export interface WithdrawalYear {
-  year: number;
-  age: number;
-  from_taxable: number;
-  from_deferred: number;
-  from_roth: number;
-  from_cash: number;
-  roth_conversion: number;
-  total_income: number;
-  ordinary_income: number;
-  capital_gains_income: number;
-  federal_tax: number;
-  state_tax: number;
-  fica_tax: number;
-  total_tax: number;
-  effective_rate: number;
-  after_tax_income: number;
-  magi: number;
-}
-
-export interface WithdrawalPlan {
-  years: WithdrawalYear[];
-  total_tax_paid: number;
-  average_effective_rate: number;
-  total_withdrawn: number;
-}
 
 // --- Roth Conversion Plan ---
 

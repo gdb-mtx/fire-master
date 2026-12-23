@@ -37,9 +37,9 @@ export function HoverLayer({ x0, x1, top, bottom, toIndex, onIndex }: {
   );
 }
 
-export function DataTable({ head, rows }: { head: string[]; rows: (string | number)[][] }) {
+export function DataTable({ head, rows, height }: { head: string[]; rows: (string | number)[][]; height?: number }) {
   return (
-    <div className="rt-tablewrap">
+    <div className="rt-tablewrap" style={height ? { height, maxHeight: height } : undefined}>
       <table>
         <thead><tr>{head.map((h) => <th key={h} scope="col">{h}</th>)}</tr></thead>
         <tbody>
