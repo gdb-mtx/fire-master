@@ -1,154 +1,154 @@
-# CLAUDE.md
+# FIREMaster
 
-Read ARCHITECTURE.md for design philosophy and the two-interface architecture (frontend = cockpit, Claude Code = co-pilot). That document is the key to using this app well: the backend APIs are the real product, and Claude Code pointed at them is the analysis layer.
+A personal financial-independence planner. Monarch Money supplies accounts and
+transactions; the backend turns them into spending, net worth, property and
+retirement projections. **The backend APIs are the real product:** Claude Code,
+pointed at them, does the analysis, and the web pages are the cockpit.
+[ARCHITECTURE.md](ARCHITECTURE.md) explains the design.
 
-Read docs/PROPERTY_MODULE.md before touching property classification.
+- **`CLAUDE.local.md`**, if it exists, holds the owner's own notes. Read it too;
+  it is never committed.
+- **Just updated this checkout?** Read the newest section of
+  [docs/UPGRADING.md](docs/UPGRADING.md) and run `scripts/upgrade_check.py` with
+  the user before trusting any projection. It lists what changed in their data
+  and what needs their decision.
+- **The repo is public, and every commit reaches users.** No one's balances,
+  bills or account names in code, comments, tests or docs.
 
-If a `CLAUDE.local.md` exists here, read it too — it carries the owner's machine-/data-specific notes and is never committed.
-
-**Just updated this checkout?** Read the newest section of docs/UPGRADING.md and run `scripts/upgrade_check.py` with the user before relying on projections — it lists what the update changed in their data (pinned plan dates, sale events, Runway defaults) and which items need their decision.
-
-## Module map
-
-| Module | Entry point |
-|--------|-------------|
-| Monarch sync + Net Worth | `app/ingestion/monarch_sync.py` |
-| Spending Analyzer | `app/engines/spending.py` |
-| AI Advisor (de-prioritized — Claude Code is the preferred analysis tool) | `app/advisor/manager.py` |
-| Asset Hub + Enrichment | `app/engines/asset_hub.py` |
-| FIRE Projections + Scenarios | `app/engines/fire_projections.py` |
-| Tax Engine + Monte Carlo | `app/engines/tax_engine.py`, `app/engines/monte_carlo.py` |
-| Spending Tracker | `/api/spending/tracker`, `/tracker` page |
-| Scenario System | `fire_scenarios` table, `get_effective_config()` |
-| Property P&L | `app/engines/property_pnl.py`, `/api/properties`, `/properties` page |
-| Transactions Ledger | `app/api/transactions.py`, `/api/transactions`, `/transactions` page |
-| Monarch tag sync (bidirectional) | `scripts/monarch_tag_writeback.py` (out), `reclassify()` tag map (in) |
-| Retirement page | `frontend/src/components/retirement/` (`model.ts` computes every sentence from `/api/fire/wealth-projection`: per-point flows, `milestones`, `assumptions`; `story.ts` tells the plan in chapters and words the live/typed `inputs`; `cover.ts` holds each year's income against the health-cover limits. Templates filled from the response, no AI, no fixed text about a plan) |
-
-Test suite: **536 unit tests, ~3s** (`cd backend && uv run pytest -v`) + **34 Postgres integration tests** (skipped unless `TEST_DATABASE_URL` points at a scratch DB; CI runs them). Run after engine, config, tax, or scenario changes.
-
-**Runway burn:** default = trailing 90-day outflows MINUS payments matched to cashflow expense events (`engines/event_matching.py`, shared with the Tracker's Adjusted mode): a paid special-assessment installment is the event, not recurring spend. Matching reads planned, confirmed AND completed events (`CashflowEngine.get_active_events`); only planned/confirmed project forward — marking a paid installment completed must never put it back into the burn (it did until Oct 2026). Unmatched one-offs stay in — add a (past) event to exclude one. Saved overrides live in `custom_assumptions.runway` ("Save as default" on the page); no fallback to target spending. The burn is ALL-IN as of today (every home still owned, health insurance, everything); the projection changes it only for a FUTURE plan sale (cost off from its month) and dated events. A CLOSED sale never comes off a typed/saved burn (a saved 13,000 once ran as 7,114), and comes off the trailing burn only by `closed_sale_window_share()`: the part of the 90-day window the home was still paid for, zero after 90 days. The Retirement budget is NOT all-in (health + `in_base_burn: false` carry are added on top), so the two numbers differ by those lines.
-
-**Property P&L gotchas:**
-- Transactions are classified to a property by DB-stored merchant rules (`property_rules`), stamped onto `transactions.property_id/property_category/property_source` by `PropertyPnLEngine.reclassify()` (runs post-sync + on `POST /api/properties/reclassify`).
-- **Rental income can't land on a credit card.** A positive Airbnb-style amount on a credit-card account is a *guest refund* (a trip the owner booked), NOT a host payout — host payouts hit checking. `classify_transaction(..., is_credit_card=)` skips the income branch for credit-card rows; `reclassify`/`clear_override` join `accounts` to supply it. The guard is income-only — property expenses on a credit card still classify.
-- `property_source='manual'` = user override; reclassify NEVER touches those (clobber guard). Like account enrichment, the property_* columns survive Monarch re-sync.
-- P2P payments (Venmo/Zelle) never get auto-rules — the merchant carries no property signal. Classify per-transaction (manual override or Monarch tag).
-- Per-month P&L figures (`monthly_cost`, rent a month, `net_per_year`, `rental_potential`) divide by CALENDAR months — from the later of the period start and the property's first transaction ever, through this month (`months_in_period`, returned as `totals.months` / `first_month`). Never by months that had a transaction: that read a quarterly bill as a monthly cost (fire-master#25).
-- Tracker excludes any `property_id IS NOT NULL` row (one predicate in `_tracker_base_query()`); Runway/FIRE burn deliberately do NOT — they still count property spend.
-- Manual/off-Monarch entries are `Transaction(source=MANUAL)` on the synthetic "Manual / Off-Monarch" account, `external_id=NULL` so the reconciler ignores them.
-- Seed/refresh from config: `cd backend && uv run python ../scripts/seed_properties.py` (imports `config/properties.json` → `properties` + `property_rules`, then reclassifies). Start from `config/properties.example.json`.
-
-**Transactions Ledger (`/transactions`):**
-- Monarch-like browser over ALL transactions (`GET /api/transactions`, filters: `q`/`type`/`classification`/`property_id`/`account_id`/dates, paginated). Read-only; classify actions reuse the Property override endpoints.
-- Exists because the Tracker is expense-only and Properties only lists already-assigned rows — so unclassified **income** (e.g. a P2P rental deposit) had no UI surface anywhere. The ledger is the general classification surface; inline "assign to property" reuses `set_override`.
-
-**Monarch tag sync — bidirectional (read before touching tags or `reclassify`):**
-- Property classification is two-way with Monarch via **tags** (NOT categories — a tag is multi-valued/orthogonal, so "which property" rides alongside the existing category; categories would force a combinatorial explosion). Tag name = property name, color = `Property.color`.
-- **Outbound** (our classification → Monarch tag): `scripts/monarch_tag_writeback.py` — dry-run default, `--live`, `--undo`, `--property`. Merge-don't-clobber (`set_transaction_tags` REPLACES, so it reads current tags and writes the union), paginated reads, throttled writes, idempotent. Write key = `transactions.external_id` (the Monarch txn id).
-- **Inbound** (Monarch tag → our P&L): `reclassify()` maps a tag back to its property via `match_tag_to_property()` + `resolve_with_tag()`. **Precedence: manual override > Monarch tag (`property_source='monarch_tag'`) > merchant rule.** A tag agreeing with a matched rule keeps `'rule'` (no churn); a disagreeing/gap-filling tag wins as `'monarch_tag'` with category defaulted (income→Rental Income, expense→`_fallback_category`). Removing the tag in Monarch un-assigns on next reclassify. So `property_source` ∈ {`rule`, `manual`, `monarch_tag`, NULL}; ledger shows a green "tag" badge. **Tag guards** (`resolve_with_tag`): a tag on a LOAN account is ignored (the lender-side principal line mirrors a payment already booked as Mortgage — tagged, it used to land as Rental Income); a tagged positive on a CREDIT CARD is a refund, booked as a contra-expense, never income (unless Monarch's category is exactly Rental Income).
-- Celery runs `reclassify` post-sync but does NOT hot-reload — **restart the worker after engine edits** or the auto path runs stale code (the API/`POST /api/properties/reclassify` is current via uvicorn `--reload`).
-
-## Tech stack
-
-- **Backend**: Python 3.12 / FastAPI / SQLAlchemy 2.0 async / PostgreSQL 16 / Celery + Redis
-- **Frontend**: React 18 + TypeScript / Vite / Tailwind CSS / lightweight-charts + Recharts / TanStack Query
-- **Package management**: uv (pyproject.toml) for Python, npm for frontend
-- **Infrastructure**: Docker Compose (postgres, redis, backend, celery-worker, celery-beat)
-
-## Key commands
+## Commands
 
 ```bash
-# Tests — RUN AFTER ENGINE/CONFIG/TAX/SCENARIO CHANGES
-cd backend && uv run pytest -v
-
-# Full stack
-./scripts/start.sh               # postgres, redis, backend, celery, frontend
-
-# Backend (from backend/)
-uv sync                          # Install Python deps
-uv run uvicorn app.main:app --reload  # Dev server :8000
-uv run alembic upgrade head      # Apply migrations
-uv run celery -A app.tasks.celery_app worker --loglevel=info -I app.tasks.sync_tasks
-uv run celery -A app.tasks.celery_app beat --loglevel=info
-
-# Frontend (from frontend/)
-npm install && npm run dev       # Dev server :5173
-
-# First-run seeds (from backend/)
-uv run python ../scripts/seed_demo.py         # full demo persona: accounts, history, income, events, config (refuses on Monarch DBs; --remove to clear)
-uv run python ../scripts/seed_config.py       # starter FIRE config persona (blank-slate alternative to the demo)
-uv run python ../scripts/seed_scenarios.py    # example scenarios
-uv run python ../scripts/seed_properties.py   # properties + rules from config/properties.json
-uv run python ../scripts/monarch_login.py     # Monarch auth (one-time)
-
-# Reports
-cd backend && uv run python ../scripts/report_expense_scrub.py [YEAR]
+./scripts/start.sh                                # everything: database, API :8000, Celery, pages :5173
+cd backend && uv run pytest -q                    # run after any engine, config, tax or scenario change
+cd frontend && npx tsc -b                         # type check
+cd backend && uv run alembic upgrade head         # apply database migrations
+cd backend && uv run python ../scripts/monarch_login.py   # connect Monarch (typing doesn't echo)
 ```
 
-## Architecture gotchas
+Always `uv` for Python, never pip. The Postgres tests in
+`backend/tests/integration/` are skipped unless `TEST_DATABASE_URL` points at a
+scratch database; CI runs them.
 
-Things that will cause bugs if you don't know them.
+**Seed scripts write to the database**, so check whose it is first:
+`seed_demo.py` (a full demo household; refuses on a Monarch database, `--remove`
+clears it), `seed_config.py` (a starter plan), `seed_scenarios.py` (examples),
+`seed_properties.py` (from `config/properties.json`).
 
-**Data layer:**
-- All monetary values: BIGINT cents in PostgreSQL
-- Use `displayBalance` (not `currentBalance`) for account balances
-- Account enrichment fields survive Monarch sync (not overwritten)
-- **Accounts Monarch stops returning are orphaned, never deleted** (Oct 24 2026: a re-link left the old rows counted, +~$1.2M net worth). After each `sync_accounts`, every `source=MONARCH` row whose `external_id` is absent from Monarch's live set (deactivated counts as absent; **hidden stays live** — it still exists in Monarch, it just isn't upserted) gets `include_in_net_worth=false` + `custom_data.monarch_orphaned_at` (`_orphan_accounts_stmt`); transactions and enrichment stay, no today-snapshot is written for it. Reappearing clears the flag and `include_in_net_worth` follows Monarch again. Only unflagged rows are touched, so hand re-including an orphan sticks. Guards: MANUAL never matches; `fire_role == "system"` never matches (NULL-safe); a failed fetch raises first; an empty/all-deactivated list skips the pass. `GET /api/accounts` exposes `monarch_orphaned_at`.
-- Demo-seed rows (`scripts/seed_demo.py`) are `source=MANUAL`, `external_id=NULL`, marked `custom_data.demo_seed=true` — invisible to sync/reconcile; `--remove` deletes exactly those
-- Uses `monarchmoneycommunity` fork (original `monarchmoney` unmaintained, domain rebrand broke it)
-- Uses `bcrypt` directly (not `passlib` — incompatible with bcrypt 5.x)
-- **Enum columns in raw SQL expressions** (`case()`, on-conflict `set_`): never pass a bare enum member as a literal — it binds the lowercase `.value`, but the PG enum labels are member NAMES, and one bad bind aborts the whole transaction (the Aug 4 sync outage). Route through `stmt.excluded.<col>` or an explicitly typed bind, and cover the path in `tests/integration/` — mock tests structurally cannot catch this class.
-- Celery worker needs `-I app.tasks.sync_tasks` for task autodiscovery
-- Category `is_income`/`is_transfer` derive from Monarch's parent group first (`classify_flags()` in `category_sync.py`), hardcoded name sets are the fallback only — custom-named income categories ("Alice - Paycheck") must count as income (fire-master#11). "Investment" is a transfer by exact name: Monarch files some brokerage buys there under its Financial (spending) group (fire-master#26). Readiness uses the window-AVERAGE savings rate, clamped 0-100; never a single month's point.
-- `get_settings()` uses `@lru_cache` — restart backend after .env changes
-- Expense reconciliation vs Monarch intentionally runs higher: tax refunds are not netted against spending (conservative burn rate)
-- Incremental sync look-back = `INCREMENTAL_SYNC_DAYS` (45 days) in `monarch_sync.py`, used by both `sync_transactions` and `reconcile_transactions`. Was 7 days, which silently + permanently dropped any txn that posted >7 days after its date or fell in a >7-day sync gap (no incremental pass ever looks back further). If the stack is offline >45 days, run a backfill (`run_full_sync(full_history=True)`, or `sync_transactions(start_date=...)` for a pure upsert with no delete). Reconcile-delete is scoped to `source=MONARCH` rows only — never touches manual entries.
-- **Reconnecting: `RequireMFAException` does not mean what it says.** `monarchmoney`'s `_multi_factor_authenticate` raises `RequireMFAException("Multi-Factor Auth Required")` for *any* HTTP 403 and swallows body-parse failures (`except Exception: pass`), so a stale TOTP, a CAPTCHA wall (`error_code: CAPTCHA_REQUIRED`, recoverable via the lib's `login_with_cookies()`), and a blocked client all produce the identical message. Try a fresh code on a new 30-second cycle first — that was the fix on Sept 15 2026. To see the real cause, POST to `https://api.monarch.com/auth/login/` directly and print the status + body. Note `monarch_login.py` now uses `getpass`, so password and MFA entry do not echo — it is not frozen.
-- **A Monarch 401 is terminal, never retried.** The session token is an opaque server-side key with no client-readable expiry, so a revocation is only detectable by calling. `MonarchClient.connect()` therefore probes with `get_subscription_details` (cheapest authenticated query) and `_typed_errors` maps 401 -> `MonarchAuthError` / 429 -> `MonarchRateLimitError` on every client method. `run_full_sync` re-raises `MonarchAuthError` past its per-step handlers, `sync_balance_snapshots` stops its per-account loop (partial rows still upserted), and the Celery task skips its retry. This is the Sept 2026 outage: a token revoked ~Sept 6 reported itself as **429 Too Many Requests** because a dead session was swallowed by every handler, fanned out to ~30 rejected calls per pass, and retried 3x — we manufactured our own rate limit and it hid the real 401. Never let an auth failure re-enter the retry path.
-- Monarch assigns a NEW `external_id` when a pending txn posts (and often refines the merchant name), so the pending row becomes an orphan. `reconcile_transactions` deletes orphans (DB MONARCH rows absent from Monarch's current set for the window) — that's how pending/posted dups get cleaned. **A pure-upsert backfill leaves orphans behind**, so always follow `sync_transactions(start_date=...)` with `reconcile_transactions(start_date=...)`. NB: external_id uniqueness does NOT prevent these dups (two IDs, one real charge); to detect, diff our `external_id`s against Monarch's current set, not by merchant name (spelling drifts).
+**Restart after changes:** the Celery worker after any engine edit (it keeps
+running the old code), the backend after an `.env` edit. To start one piece by
+hand, use the commands at the end of [docs/GOTCHAS.md](docs/GOTCHAS.md).
 
-**Projection engine (read before touching):**
-- EVERYTHING is real-terms as of Jul 2026 — `project_lifetime()` (single-pool, drives `/timeline` + scenario what-ifs) and `project_wealth_pools()` (pool-aware, the trusted engine) now share the frame; they differ in STRUCTURE. Do NOT copy mechanics between them, and never inflate a flow with `(1+i)**yr`.
-- `project_wealth_pools()` is the trusted model. All rates REAL (after-inflation). Spending flat = constant purchasing power. SS flat = COLA offsets inflation.
-- IRA-A earns its configured real growth rate; SEPP payments follow the IRS amortization calc — different things (investment return vs tax calc). Don't change financial assumptions without solid reasoning.
-- ALL rates in `custom_assumptions.projection` — zero hardcoded values. Engine defaults are neutral (zero/disabled); everything meaningful comes from config.
-- `custom_assumptions.property_sales` is the ONE documented property-sale mechanism: generic, per-property entries (dynamic value, cap gains incl. §121 + state tax, mortgage payoff via amortization, proceeds routed to a `taxable_pool` drawn before IRA-B). **Full mechanism + config keys: ARCHITECTURE.md (Projection Engine).**
-- **Plan months are calendar months — nothing stored drifts.** `property_sales[].sale_date`, `sepp.start_date`, `rrsp.start_date`, `projection.cash_savings_cutover_date`, `debt_paydown.car_loan_payoff_date` ("YYYY-MM"). The older offset keys (`sale_month`, `sepp_start_month`, `start_month`, `cash_savings_cutover_month`, `car_loan_payoff_month`) counted from TODAY and slid every month. `engines/plan_months.py`: `resolve_month_offset()` reads (pin wins); `pin_plan_months()` runs on EVERY write — config PATCH (as a merge patch: the offset key is sent null), scenario create/update, both history restores, the seed scripts — converting an offset to the month it points to that day. Migration c3d4e5f6a7b8 pinned everything already stored. A UI field must edit the DATE, never an offset (re-saving an offset would re-pin it to today + N). Legacy single-property blocks are not covered (not extended). A `property_sales` entry with NO date is HELD (`plan_months.is_held` / `sale_offset` → None): never sold, carry + rent continue — it used to resolve to month 0 and sell immediately. The Runway reads the ACTIVE plan's pinned `property_sales` (`CashflowEngine._get_plan_sales`): proceeds land in the sale month via the same `property_sale_net_proceeds()` the pool engine uses, carrying cost/rental income stop from then on, and the entry's `suppress_cashflow_match` drops the hand-made income event it replaces (suppression is INCOME-only everywhere — `sale_event_suppressed()`). Unpinned legacy offsets stay Retirement-only. A sale that has HAPPENED gets `closed: true` (`plan_months.is_closed`): sold from month 0 in every engine, zero proceeds (already in the balances), carry/rent/income deltas apply, its hand-made event stays suppressed. Never leave a past `sale_date` un-closed — it resolves to "now" and re-lands the proceeds every month (Runway + pool engine).
-- LEGACY blocks (`miami_sale`, `sauvie_sale`, `str_income`, `mortgage_recast`, `park_city`) are retained for author back-compat only and are clearly banner-marked in the engine — do not use them in new configs, do not extend them. `property_sales` supersedes them whenever present.
-- `re_bucket` tokens: `primary | secondary | income` (legacy property-name tokens still alias for back-compat).
-- Configurable matchers (all under `custom_assumptions`): `occupancy_source_match` (top-level; rental-source name substrings the occupancy haircut applies to; empty = all rentals), `projection.sell_event_label_match` (cashflow-event substring that drops secondary-property equity; None = disabled), `projection.illiquid_vest_event_match` (substrings that reduce the illiquid pool; default `["vest"]`). Both fire on INCOME events only, like every other name matcher — an expense "… Special Assessment" carrying the label once zeroed the secondary property's equity.
-- Mortgage recast (legacy): `miami_sale.monthly_cost` must be the ORIGINAL pre-recast value (engine adjusts it).
-- Drawdown waterfall order: taxable → IRA-B (after 59½) → forced RMDs → Roth. A pool is drawable whenever it holds money — `property_sales` gates ONLY sale mechanics, never the waterfall (fire-master#12). `custom_assumptions.roth_pool` = `{starting_balance, return_rate}` is the ONLY door tax-free money enters the projection (`tax_free_reserve` accounts feed net worth only); drawn last, no age gate, no RMDs (fire-master#13). RMDs: from `config.rmd_start_age` the IRS Uniform Lifetime minimum is forced from IRA-A+IRA-B (same `_get_rmd_divisor` as the tax engine); the excess beyond the open gap is redeposited to taxable, carried in `WealthPoolPoint.rmd_redeposit` inside `ira_draw` — never add it to cash. `projection.enforce_rmd: false` opts out (fire-master#14). Full mechanics: ARCHITECTURE.md.
-- **Opt-in `projection.open_all_iras_after_59_5`** (Oct 2026): the 72(t) account (IRA-A) joins the waterfall once it opens — after IRA-B, before the Roth, in both cash modes — and in threshold mode the repair draws IRA-B, then the open IRA-A, after taxable from 59½. It opens at the LATER of 59½ and five years after the series' FIRST payment (an earlier extra draw modifies the series: 10% back on every payment, with interest). The first payment is read with `resolve_month_offset(..., clamp=False)` — the default clamp turns a past start into "now" and would restart a running series' clock. No series, or one starting at/after 59½: opens at 59½. `cash_rule` carries `open_all_iras` / `age_59_5_month` / `ira_a_open_month`. Unset = byte-identical (golden). Before narrating a before/after: today's engine lets cash sit below $0 at no cost while locked IRAs keep growing, so opening them can LOWER wealth at 82 — same income and spending, less growth on money that should have paid bills.
-- Cash can go negative ONLY while no drawable pool exists (pre-rescue bridge stress; frontend clamps display at 0). Once the taxable (then Roth) pool is funded, a repair draw tops cash back to exactly $0 (with `open_all_iras_after_59_5`, the IRAs too from 59½) — a resting-at-zero cash line means "living off pool draws, no buffer", and the Retirement page must always say what pays then (the cash chart labels the $0 stretch with the monthly draw; readouts name every source). The repair measures the shortfall AFTER the month's flows (a payout landing in the month covers the hole itself; measuring the opening balance sold pool money into idle cash). Above zero, cash is held at up to `ira_b_draw_threshold_months` × the monthly gap: the pool pays the gap while cash is below that, so cash plateaus at whatever it held when pool draws began. **Opt-in cash cushion** (`projection.cash_cushion_months`, + `cash_cushion_floor` $, + `invest_cash_above_cushion`): cash is kept at N months of the REGULAR shortfall (spending − income sources − SS − 72(t) − RRIF; events and lumps never size it), refilled each month from required IRA withdrawals first, then taxable, then IRA-B after 59½, then Roth; the sweep moves cash above the cushion into taxable. Unset = the threshold rule, byte for byte (`tests/test_wealth_pools_golden.py`, every month and field of 7 configs — re-record only for an intended default-path change).
-- **Retirement balances are typed unless `balance_from_roles` is set** (opt-in on `sepp`, `rrsp`, `roth_pool`; `live_pool_balance`): then the pool starts from the live accounts. IRA-A keeps its typed size, IRA-B is the rest; `rrsp.withholding_rate` nets the RRSP. `rrsp.return_rate` (opt-in, real) grows the RRSP; unset, it never grows, which made putting the RRIF off look far too expensive. `property_sales[].recapture_tax` = dollars of tax on depreciation, off the proceeds (pool engine and Runway).
-- **The Tracker's target comes from the plan** (`SpendingEngine.get_plan_tracker_target`): budget − homes inside it, + health insurance until Medicare in Raw. Never hard-code it again (it was $5,000). **Adjusted (the page's default) leaves out health premiums and payments that paid a planned event** (`_get_adjusted_exclusions`, API flag `exclude_planned`); every view and the target must use the same set, and the summary lists it in both modes. Health premiums match by category + parent: "Insurance" alone is also car and boat. Tracker rows are expenses positive, refunds negative: the "→ property" menu always files under "Other", never rent.
-- **The Dashboard lists only accounts net worth counts** (`include_in_net_worth`, not `fire_role == "system"`), so the rows add up to the headline. Sold homes, their loans and the imported-history account stay in the database.
-- One-off cashflow events dated before today are dropped (not clamped to month 0).
-- **Cashflow events reach EVERY forward engine** via `build_cashflow_schedule()` in `fire_projections.py` — `project_wealth_pools`, `project_lifetime` (→ `/timeline` `on_track`), and Monte Carlo all consume it; `compute_bridge_status`/`compute_readiness` use `_recurring_events_active_now()` for the "now" snapshot (fire-master#16/#17: three of those paths were event-blind and simulated a zero-income household for an event-based plan). Never expand events inline in an engine again. Rules: calendar-month offsets, monthly/quarterly/annual recurrence in phase with the start date, end_date month inclusive, probability-weighted. Single-pool engines (`project_lifetime`, MC) SKIP conversion INCOME events (sale proceeds / vests matched by `sell_event_label_match`, `illiquid_vest_event_match`, `property_sales[].suppress_cashflow_match`) — their net worth already holds the asset at book value. `project_lifetime` falls back to trailing-12-month transaction income ONLY when neither income sources nor income events exist.
-- **Earned income has ONE cutoff rule** (fire-master#27): `engines/earned_income.stops_at_retirement()`. Undated salary/bonus/side_hustle that started before the retirement date stops there; earned income starting on or after it runs to its own `end_date`, or for life; an explicit `end_date` always wins. Read by `_income_at_month` (timeline, Monte Carlo), the Runway's lockstep duplicate, the Roth ladder, and `compute_fire_number`. `project_wealth_pools` stays outside it on purpose: no working phase, it skips earned income of every kind (the Retirement page says "This assumes you've stopped working"); counting dated work income there is its own queued item.
-- **The FIRE number reads the plan's RECURRING life** (Nov 2026; it was target spending − undated income − SS and read a third of a real plan's need): budget with each `property_sales` entry as the pool engine treats it (`plan_property_lines()`, also the Monthly Cash Flow card's month-0 burn — never re-derive those rules), × spending phase; + health insurance until Medicare; − continuing sources (rentals at the plan's occupancy), SS/pension, recurring cashflow events. One-time money (sale proceeds, payouts, vests) is NOT subtracted. Not yet retired: years from the retirement age. Already retired: years still ahead, from today. A plan with none of those lines and a future retirement date gives the old closed form to the dollar (`tests/test_fire_number_plan.py`). Since Dec 2026 `project_lifetime` and Monte Carlo add the same property lines and health insurance (the bare budget made Monte Carlo's success rate describe a cheaper life than the plan's).
-- **Social Security has ONE setting** (fire-master#20, Sept 16 2026): `social_security_monthly` is the benefit payable at `social_security_start_age`, read identically by `project_wealth_pools`, `project_lifetime`, Monte Carlo, readiness and `compute_fire_number`. The legacy `projection.ss_claim_age` / `ss_early_reduction` keys are ignored by the engine and deleted by the config page on save (explicit `null`); they re-reduced an amount already entered for its claiming age and let the pool engine disagree with every other one. To model early claiming, enter the reduced amount and the early age in the main fields.
-- Monte Carlo (`monte_carlo.py`) shares the real-terms frame: lognormal nominal returns + correlated stochastic inflation (ρ=−0.25) → real return per year; spending/income/SS flat real. Vol/correlation overrides live in `custom_assumptions.monte_carlo`. **Opt-in** `monte_carlo.simulation_method: "historical_blocks"` swaps the iid draw for overlapping 7-year blocks of joint (S&P, 10y Treasury, CPI) 1928-2025 observations (`app/data/historical_market_returns.py`, Damodaran, cited), log-recentered to the configured return/inflation so only the sequences are historical; `historical_block_years`, `stock_weight` tune it. Default stays parametric — never flip it for everyone. Do NOT reintroduce nominal `(1+i)**yr` multipliers on flows — that was the pre-Jul-2026 double-count bug. Known limit: ONE undifferentiated portfolio (no 59½ gate / taxable-first waterfall / SEPP), so it cannot measure sequence risk inside a bridge — a pool-aware MC is separate work.
-- **Income tax on withdrawals is opt-in** (`projection.withdrawal_taxes`, Dec 2026; `?taxes=true|false` previews it unsaved). `engines/withdrawal_tax.py` is the one calculator (2026 federal tables shared with `tax_engine`, Oregon's own schedule in `STATES`, any other state a flat rate). `project_wealth_pools` adds up each calendar year (IRA draws, RRSP/RRIF gross with a credit for what was withheld, Social Security, brokerage PROFIT with its basis tracked, interest) and pays the bill the next April as a one-off (`WealthPoolPoint.tax_paid`, inside `event_expense`, so it never sizes the cushion). A home sale's tax stays in its proceeds; rent and events aren't taxed. Monte Carlo, the timeline and the FIRE number are before tax and say so. Unset = byte-identical (golden).
-- **"Paid until"** (`FireProjectionsEngine.paid_until`): the same engine run to 95 with ONE cautious real rate for every account (`projection.cautious_growth`, default 3.5%), reporting the age the bills stop being paid. A short stretch that recovers is `short_months`, not the end.
-- **Live figures** (`engines/live_inputs.py`, opt-in each): `property_sales[].balance_from_roles` reads the home's value (assets) and loan (debts) in those roles, for the pool engine AND the Runway; a cashflow event with a linked account and `amount_from_account` follows that balance. Read an event's amount with `event_amount_cents(cf)`, never `cf.amount_cents`, in anything that projects. `projection_inputs()` lists every starting figure as live or typed, with the day a live one last moved: linked accounts can still be kept by hand.
-- **Health-cover limits** (`engines/health_cover.py`, Dec 2026): the Retirement page holds each year's `tax_years[].counted_income` against the limits in `health_cover` (Medicaid 138% of the poverty guideline, by the month; Oregon adds OHP Bridge, 200%, by the year; a joint return is at least two people). Counted income = every taxed line with ALL of Social Security + `home_sale_gains`; never rent, work income or dividends. It is a reading only: it never changes what the plan spends on health insurance. It needs `tax_years`, so tax on withdrawals must be on (or previewed).
-- **The withdrawal plan is gone** (Dec 2026: `optimize_withdrawal_sequence`, `/api/tax/withdrawal-plan`, `plan_year_bills`, `tax.cash_yield_rate`). It drew one fixed order with no 59½ rule and never read the plan. Year-by-year withdrawals and tax come from `tax_years` on the wealth projection. Accounts filed `TaxTreatment.NOT_DRAWN` (`classify_account`: homes, private holdings, vehicles, speculative, system rows) are kept out of the taxable group on Tax Planning.
+## Before you change an area, read its notes
 
-**Config & scenarios:**
-- FIRE config is single-row table. Config page saves to BASE config, not active scenario overrides.
-- Scenarios store overrides-only JSONB, deep-merged via `get_effective_config(scenario_id)`. It ALWAYS returns a detached copy (never the session row) and raises `ScenarioNotFoundError` for an unknown explicit id — mapped to 404 by the app-level handler in `main.py`, never a silent fallback to the base plan.
-- Scenario overrides are validated on WRITE (`schemas/fire.py::_validate_scenario_overrides`: top-level keys must be fire_config columns, `custom_assumptions` must be an object, date columns ISO) and read TOLERANTLY (`_apply_overrides` skips a bad entry with a warning — psql, seeds and history restores bypass the API). Lists replace wholesale.
-- Config PATCH uses `flag_modified` + `db.refresh` for JSONB dirty-tracking.
-- `PATCH /api/fire/config` merges `custom_assumptions` server-side as an RFC 7386 JSON Merge Patch (`app/core/merge.py`): omitted keys survive, dicts merge recursively, arrays/scalars replace, explicit `null` DELETES a key (fire-master#9). Clients (config page, tax planner, Claude Code) send ONLY the keys they manage — never resend a full spread (a stale spread clobbers concurrent edits), and clear a field by sending `null`, not by omitting it. Scenario `_apply_overrides` keeps its own one-level merge — different contract, do NOT unify them.
-- Every `fire_config` AND `fire_scenarios` UPDATE/DELETE is archived to `fire_config_history` / `fire_scenario_history` by Postgres triggers (fire-master#10 pattern; DDL in the respective `app/models/*_history.py`, shared by the migrations and the PG integration tests). `GET /api/fire/config/history` + `POST /api/fire/config/history/{id}/restore` (restore replaces `custom_assumptions` wholesale, is itself archived); `GET /api/fire/scenarios/history` + `POST /api/fire/scenarios/history/{id}/restore` (restores content only — `is_active` is a selection pointer, untouched on update-restore, False on delete-resurrect). Triggers fire on ALL write paths incl. seed scripts and psql — don't add app-level history code.
-- Seed scripts upsert (update existing, don't duplicate).
+[docs/GOTCHAS.md](docs/GOTCHAS.md) has a section for each: database · Monarch
+sync · properties and tags · plan dates, home sales and events · retirement
+engine · Monte Carlo · Runway · Tracker and Dashboard · config and scenarios ·
+frontend. Most entries are there because something broke. The rules below are
+the ones that apply almost every time.
 
-**Frontend:**
-- Theme: warm-cream light UI (#f0ebe0 bg) with dark sidebar; accents `--green` #2e8b6e family — CSS vars in `index.css :root`
-- Native fetch wrapper (no axios).
-- Advisor bubble disabled in Layout.tsx.
-- Event state comes from STATUS, never the date alone: completed = received/paid, cancelled = ignored, a past planned/confirmed event is "date passed" (projections stopped counting it, the money may not have moved). The Runway list used to call any past-dated event "realized".
-- Workflow: enter enrichment + config in the frontend → backend stores → Claude Code queries APIs for analysis.
+## Rules everywhere
+
+- **Money is whole cents.** Projections are in today's dollars: rates are after
+  inflation, and a cash flow is never multiplied by `(1+i)**yr`.
+- **Rates and assumptions come from `custom_assumptions`, never from code.**
+  Don't change a financial assumption without solid reasoning.
+- **New behavior goes behind a setting that is off by default,** so existing
+  plans keep their numbers. `tests/test_wealth_pools_golden.py` checks this
+  month by month; re-record it only when the default is meant to change.
+- **Store calendar months ("2027-03"), never "N months from today".** Offsets
+  slide a month later every month. A form field edits the date.
+- **Saving config: send only the keys you're changing.** Leaving a key out keeps
+  it, `null` deletes it, and a list replaces the whole list.
+- **Never put a bare enum member in a raw SQL expression** (`case()`, the `set_`
+  of an upsert). It sends the wrong label and aborts the whole transaction. Use
+  `stmt.excluded.<col>`, and test it in `tests/integration/`: mocks can't catch it.
+
+**One rule, one function.** Several engines share each of these. Call the
+function; never write the logic again.
+
+| For | Use |
+|---|---|
+| Dated income and expense events | `build_cashflow_schedule()` in `engines/fire_projections.py` |
+| An event's amount | `event_amount_cents()` in `engines/live_inputs.py`, never `cf.amount_cents` |
+| Reading or saving a plan month | `resolve_month_offset()`, `pin_plan_months()` in `engines/plan_months.py` |
+| What a home costs the plan, and what its sale brings | `plan_property_lines()`, `property_sale_net_proceeds()` in `engines/fire_projections.py` |
+| When pay stops at retirement | `stops_at_retirement()` in `engines/earned_income.py` |
+| Income tax on withdrawals | `engines/withdrawal_tax.py` |
+| The plan with a scenario applied | `get_effective_config()` |
+
+## Projection engine
+
+- **`project_wealth_pools()` is the engine to trust;** it draws the
+  Retirement page's charts and scenarios. `project_lifetime()` (the timeline) and Monte Carlo
+  treat all money as one pot, so they can't show the risk of the years before
+  59½. Don't copy mechanics between them.
+- **Money is drawn in this order:** brokerage, IRA-B from 59½, required
+  withdrawals, Roth. Any pool that holds money can be drawn, home sale or not.
+  Cash goes below zero only in months when no pool can be drawn yet.
+- **Retirement account balances don't reach the plan by themselves.** They are
+  typed in the config unless `balance_from_roles` is set.
+- **Home sales live in `property_sales`.** No date means the home is kept. Once a
+  sale has happened, mark it `closed: true`, or its proceeds land again every
+  month. The older blocks (`miami_sale`, `sauvie_sale`, `str_income`,
+  `mortgage_recast`, `park_city`) stay for old configs only.
+- **Settings that match events by name act on income only,** never on expenses.
+- **Social Security is one amount, already right for its starting age.** Never
+  reduce it again for claiming early.
+- **Off unless switched on:** tax on withdrawals, the cash cushion, opening every
+  IRA after 59½. Monte Carlo, the timeline and the FIRE number are before tax.
+- **The Runway's spending and the Retirement budget differ on purpose.** The
+  Runway counts everything paid today; Retirement adds health insurance, and any
+  home left out of the budget, on top.
+
+## Monarch and properties
+
+- **A 401 from Monarch is final: never retry it.** Retrying once turned a dead
+  login into a rate limit that hid the cause. Wrap every new client method in
+  `@_typed_errors`.
+- **"Multi-Factor Auth Required" can mean any refusal,** not just a bad code. Try
+  a fresh code first, then see the notes.
+- **After a backfill with `sync_transactions(start_date=...)`, run
+  `reconcile_transactions` from the same date,** or pending charges stay as
+  duplicates.
+- **Sync never overwrites what a person entered:** account roles and notes,
+  manual transactions, and any row with `property_source='manual'`.
+- **A property is decided by hand first, then by Monarch tag, then by merchant
+  rule.** Never write a merchant rule for Venmo or Zelle. Money in on a credit
+  card is a refund, not rent.
+- Use `displayBalance`, not `currentBalance`.
+
+## Pages
+
+- Every sentence on the Retirement page is computed from the API response: no AI,
+  and no fixed text about someone's plan.
+- An event's state comes from its status, not its date. A past planned event is
+  "date passed", not "received".
+- Colors are CSS variables in `index.css`. Requests use the built-in fetch
+  wrapper, not axios.
+
+## Where things are
+
+Backend paths are under `backend/app/`, page code under `frontend/src/`.
+
+| Part | Start at |
+|---|---|
+| Monarch sync, net worth | `ingestion/monarch_sync.py`, `engines/net_worth.py` |
+| Retirement projections, scenarios | `engines/fire_projections.py`; page: `components/retirement/` (`model.ts` the numbers, `story.ts` the chapters, `cover.ts` health cover) |
+| Runway | `engines/cashflow.py`, `engines/event_matching.py` |
+| Tax, Monte Carlo | `engines/tax_engine.py`, `engines/withdrawal_tax.py`, `engines/monte_carlo.py` |
+| Health-cover limits, live figures | `engines/health_cover.py`, `engines/live_inputs.py` |
+| Spending, Tracker | `engines/spending.py`, `/api/spending/tracker` |
+| Properties | `engines/property_pnl.py`; read [docs/PROPERTY_MODULE.md](docs/PROPERTY_MODULE.md) first |
+| Transactions ledger | `api/transactions.py` |
+| Monarch tags | out: `scripts/monarch_tag_writeback.py`; in: `reclassify()` |
+| Account notes and roles | `engines/asset_hub.py` |
+| In-app advisor (Claude Code is preferred) | `advisor/manager.py` |
+| API guide with example questions | [docs/CLAUDE_CODE_USAGE.md](docs/CLAUDE_CODE_USAGE.md) |
+
+Python 3.12, FastAPI, SQLAlchemy 2 (async), PostgreSQL 16, Celery with Redis;
+React 18, TypeScript, Vite, Tailwind, TanStack Query; Docker Compose.
+
+## Keeping this file short
+
+A new lesson goes in `docs/GOTCHAS.md`. Add it here only if it applies to almost
+every change.

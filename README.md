@@ -212,3 +212,4 @@ private channel ([SECURITY.md](SECURITY.md)).
 - [docs/CLAUDE_CODE_USAGE.md](docs/CLAUDE_CODE_USAGE.md) — the AI-analyst workflow, with example prompts
 - [docs/PROPERTY_MODULE.md](docs/PROPERTY_MODULE.md) — property P&L classification internals
 - [CLAUDE.md](CLAUDE.md) — repo guide for Claude Code sessions
+- [docs/GOTCHAS.md](docs/GOTCHAS.md) — how each part really behaves, by area; read before changing one
